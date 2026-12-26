@@ -28,7 +28,7 @@ jobs:
             platform: macos-arm64
             suffix: ''
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       MACOSX_DEPLOYMENT_TARGET: '12.0'
     steps:
@@ -87,10 +87,27 @@ jobs:
           if [ "$RUNNER_OS" = "macOS" ]; then
             python -m pip install --only-binary=:all: pyobjc-framework-Quartz
           fi
+      - name: Ensure NSIS is available
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress
+          }
+      - name: Package and verify a per-user installation
+        run: python -u scripts/desktop/package.py install
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ matrix.platform }}
+          path: packages/*
+          if-no-files-found: error
+          retention-days: 7
       - name: Check tray, login entry and ten open-close cycles
         run: |
           python -m unittest discover -s scripts/desktop
           python -u scripts/desktop/compare.py
+      - name: Open via the Start menu shortcut or LaunchServices
+        run: python -u scripts/desktop/package.py check
       - name: Keep partial measurements on failure
         if: always()
         uses: actions/upload-artifact@v4
@@ -98,6 +115,23 @@ jobs:
           name: desktop-${{ matrix.platform }}
           path: |
             comparison.json
+            install-check.json
             GitBoost*.png
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Check both trays and memory for 30 minutes
+        run: python -u scripts/desktop/compare.py --soak
+      - name: Check removal and profile preservation
+        if: always() && env.ICED_EXECUTABLE != ''
+        run: python -u scripts/desktop/package.py uninstall
+      - name: Save residency measurements and package checks
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: residency-${{ matrix.platform }}
+          path: |
+            residency.json
+            install-check.json
+            GitBoost*-after-idle.png
           if-no-files-found: warn
           retention-days: 7

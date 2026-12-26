@@ -1,11 +1,48 @@
 import json
+from pathlib import Path
+import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import compare
 
 
 class Measurements(unittest.TestCase):
+    def test_only_iced_uses_the_installed_executable(self):
+        path = 'Programs/GitBoost Iced/gitboost-iced.exe'
+        with patch.dict(compare.os.environ, ICED_EXECUTABLE=path):
+            self.assertEqual(compare.executable(True), Path(path))
+            self.assertEqual(compare.executable(False).parent, compare.NATIVE)
+
+    def test_idle_checks_use_the_same_two_processes_and_reopen_both(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(compare, 'ROOT', Path(tmp)), \
+             patch.object(compare, 'RESULT', Path(tmp) / 'comparison.json'), \
+             patch.object(compare, 'ui', create=True) as ui, \
+             patch.object(compare, 'webkit', return_value=set()), \
+             patch.object(compare, 'screen'), patch.object(compare, 'check', return_value=True), \
+             patch.object(compare, 'stop') as stop, patch.object(compare, 'time') as clock, \
+             patch.object(compare, 'measure') as measure, patch.object(compare.psutil, 'Popen') as popen:
+            compare.RESULT.write_text(json.dumps(dict(revision='test', Iced=dict(unregistered=True),
+                                                      Tauri=dict(unregistered=True))))
+            clock.monotonic.return_value = 0
+            measure.side_effect = lambda proc, baseline, row, stage: row['memory'].update({stage: {}})
+            procs = [MagicMock(pid=i) for i in (10, 11)]
+            for proc in procs:
+                proc.num_threads.return_value = proc.num_handles.return_value = proc.num_fds.return_value = 3
+                proc.cpu_times.return_value = MagicMock(user=1, system=2)
+            popen.side_effect = procs
+            result = dict(revision='test')
+            compare.soak(result)
+            for name in ('Iced', 'Tauri'):
+                self.assertEqual(result[name]['trayChecks'], 31)
+                self.assertTrue(result[name]['reopened'])
+                self.assertEqual(result[name]['memory']['idle30min']['cpuSeconds'], 3)
+            self.assertEqual(popen.call_count, 2)
+            self.assertEqual(ui.tray_click.call_count, 22)
+            self.assertEqual(stop.call_count, 2)
+            clock.sleep.assert_any_call(1800)
+
     def test_background_launch_starts_with_a_hidden_window_on_both_platforms(self):
         # Tauri replaces the full window array with the Windows override.
         for config in ('tauri.conf.json', 'tauri.windows.conf.json'):

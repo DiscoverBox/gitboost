@@ -155,6 +155,15 @@ cargo run --release --locked --manifest-path src-iced/Cargo.toml -- --system-git
 - MCP 默认关闭，在“设置”中开启。独立模式使用 `http://127.0.0.1:38477/mcp`，系统模式使用 Tauri 的 `http://127.0.0.1:38476/mcp`。
 - macOS 和 Windows 上关闭窗口后保留托盘和定时健康检查。左键打开窗口，右键可测速、切换加速或退出。开启“登录时启动”会用 `--background` 在托盘启动当前模式。Iced 启动项独立于 Tauri，请避免两者同时自启接管系统 Git。移动或删除原型程序前请先关闭其启动项。
 
+#### 原生安装与内存对照
+
+测试分支的 [原生对照工作流](.github/workflows/iced-native.yml) 在 Windows x64 和 Apple Silicon 上构建两套 release 程序。Iced 的 NSIS 安装包安装到当前用户的 Programs 目录。macOS 的 DMG 包含可拖入“应用程序”的 .app。两个安装包只用于测试，Windows 未签名，macOS 仅有临时签名，均不参与正式发版。
+
+工作流在临时桌面上从安装目录运行 Iced，使用单独的测试数据，关闭加速、定时健康检查和 MCP。先分别测冷启动、10 次开关和回托盘 60 秒，再从开始菜单或 LaunchServices 打开安装的应用。最后重新启动两个程序，各开关 10 次，同时驻留 30 分钟，检查能否从托盘重开并验证卸载保留配置。
+
+- `comparison.json` 和 `residency.json` 每个阶段记录 7 次采样及中位数。RSS 包含子进程及推定同批启动的 WebKit 服务，跨进程相加可能重复统计共享页。macOS 另记物理内存占用（footprint），Windows 另记进程私有提交量（private）。
+- macOS 发送实际鼠标事件，Windows 验证图标已注册并发送托盘鼠标回调。自启测试通过设置界面开关启动项，执行注册表中的命令或加载 LaunchAgent，检查无窗口启动、托盘唤起和取消注册。托管机没有跨重启保留的桌面会话，真实重启登录需要在同一台设备上另验。
+
 ### 测试命令
 
 | 命令 | 用途 |

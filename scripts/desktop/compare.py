@@ -74,6 +74,12 @@ def measure(proc, baseline, report, stage):
     report['memory'][stage] = dict(medianMiB=measures, samples=samples)
 
 
+def executable(iced):
+    if iced and os.getenv('ICED_EXECUTABLE'):
+        return Path(os.environ['ICED_EXECUTABLE'])
+    return NATIVE / (('gitboost-iced' if iced else 'GitBoost') + ('.exe' if WIN else ''))
+
+
 def check(proc, shown):
     assert proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE, 'unexpected process exit'
     n = len(ui.visible(proc.pid))
@@ -137,7 +143,7 @@ def login_check(proc, name, exe, result):
 
 def compare(iced, report):
     name = 'GitBoostIced' if iced else 'GitBoost'
-    exe = NATIVE / (('gitboost-iced' if iced else 'GitBoost') + ('.exe' if WIN else ''))
+    exe = executable(iced)
     data = Path(os.environ['APPDATA']) if WIN else Path.home() / 'Library/Application Support'
     profile = data / ('pro.gitboost.iced' if iced else 'pro.gitboost.desktop')
     if profile.exists() or ui.startup(name) is not None:
@@ -171,7 +177,6 @@ def compare(iced, report):
             time.sleep(2)
             if cycle in (1, 10):
                 measure(proc, baseline, report, f'open{cycle}')
-            if cycle in (1, 10):
                 screen(pid, name + ('-first' if cycle == 1 else '-last'))
             ui.close(pid)
             wait_for(lambda: check(proc, False), 'close to tray')
@@ -199,12 +204,72 @@ def compare(iced, report):
         ui.cleanup(name, exe)
 
 
+def soak(result):
+    # Reuse only the isolated profiles created by this same job. Run both
+    # windows hidden together so each gets a complete 30-minute idle period.
+    previous = json.loads(RESULT.read_bytes())
+    assert previous['revision'] == result['revision']
+    processes = {}
+    path = ROOT / 'residency.json'
+    try:
+        for name in ('Iced', 'Tauri'):
+            assert previous[name]['unregistered']
+            baseline = webkit()
+            proc = psutil.Popen([str(executable(name == 'Iced')), '--background'], cwd=NATIVE)
+            processes[name] = proc, baseline
+            result[name] = dict(memory={}, pid=proc.pid)
+            wait_for(lambda: ui.tray(proc.pid), name + ' tray', 20)
+            time.sleep(10)
+            assert check(proc, False)
+            for _ in range(10):
+                ui.tray_click(proc.pid)
+                wait_for(lambda: check(proc, True), name + ' open')
+                time.sleep(2)
+                ui.close(proc.pid)
+                wait_for(lambda: check(proc, False), name + ' close')
+                time.sleep(1)
+            result[name]['cycles'] = 10
+        start = time.monotonic()
+        for minute in range(31):
+            time.sleep(max(0, start + minute * 60 - time.monotonic()))
+            for name, (proc, baseline) in processes.items():
+                assert check(proc, False) and ui.tray(proc.pid), name + ' lost its tray'
+                row = result[name]
+                row['trayChecks'] = minute + 1
+                if minute in (0, 1, 5, 10, 15, 20, 25, 30):
+                    stage = f'idle{minute}min'
+                    print(name, flush=True)
+                    measure(proc, baseline, row, stage)
+                    cpu = proc.cpu_times()
+                    row['memory'][stage].update(
+                        elapsedSeconds=round(time.monotonic() - start, 2),
+                        cpuSeconds=round(cpu.user + cpu.system, 3),
+                        threads=proc.num_threads(),
+                        handles=proc.num_handles() if WIN else proc.num_fds())
+            path.write_text(json.dumps(result, indent=2))
+        for name, (proc, _) in processes.items():
+            ui.tray_click(proc.pid)
+            wait_for(lambda: check(proc, True), name + ' reopen after idle')
+            time.sleep(2)
+            screen(proc.pid, 'GitBoost' + name + '-after-idle')
+            ui.close(proc.pid)
+            wait_for(lambda: check(proc, False), name + ' close after idle')
+            assert ui.tray(proc.pid)
+            result[name]['reopened'] = True
+    finally:
+        path.write_text(json.dumps(result, indent=2))
+        for proc, _ in processes.values():
+            stop(proc)
+
+
 def run():
     if os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted' or os.environ.get('GITHUB_ACTIONS') != 'true':
         raise RuntimeError('This test requires a fresh disposable GitHub-hosted GUI runner')
     os.environ.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=str(NATIVE / 'global.gitconfig'))
     result = dict(platform=platform.platform(), arch=platform.machine(),
                   revision=(NATIVE / 'revision.txt').read_text().strip())
+    if sys.argv[1:] == ['--soak']:
+        return soak(result)
     for name in ['Iced', 'Tauri']:
         print(name, flush=True)
         row = result[name] = dict(memory={}, cycles=0)
