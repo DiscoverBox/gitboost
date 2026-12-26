@@ -437,3 +437,35 @@ fn render_pages_and_switch_from_sidebar() {
         }
     }
 }
+
+#[test]
+fn node_editor_commits_chinese_once_and_does_not_save_preedit() {
+    use iced_runtime::core::{input_method::Event as Ime, widget::operation::focusable};
+    let (_dir, mut app) = setup();
+    app.page = Page::Settings;
+    app.dialog = Some(Dialog::Edit("trial".into()));
+    let mut renderer = Renderer::new(FONT, Pixels(16.));
+    let mut ui = UserInterface::build(
+        app.content(),
+        DEFAULT_SIZE,
+        Default::default(),
+        &mut renderer,
+    );
+    ui.operate(&renderer, &mut focusable::focus("node-name".into()));
+    let mut messages = vec![];
+    let events = [
+        Ime::Opened,
+        Ime::Preedit("zhongwen".into(), Some(8..8)),
+        Ime::Preedit(String::new(), None),
+        Ime::Commit("中文".into()),
+    ]
+    .map(Event::InputMethod);
+    let _ = ui.update(
+        &events,
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    assert!(matches!(messages.as_slice(), [Message::Input(value)] if value == "中文"));
+}

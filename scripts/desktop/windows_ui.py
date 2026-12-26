@@ -154,3 +154,56 @@ def logical_width(pid):
     r = w.RECT()
     ui.GetClientRect(handle, c.byref(r))
     return r.right * 96 / ui.GetDpiForWindow(handle)
+
+
+def pinyin_keys(pid, screenshot):
+    def languages(script):
+        return subprocess.check_output(['powershell', '-NoProfile', '-NonInteractive',
+                                        '-Command', "$ErrorActionPreference='Stop'; " + script],
+                                       text=True, timeout=45).strip()
+
+    def key(code, ctrl=False):
+        if ui.GetForegroundWindow() != window.value:
+            raise RuntimeError('app is not in the foreground')
+        if ctrl:
+            ui.keybd_event(0x11, 0, 0, 0)
+        ui.keybd_event(code, 0, 0, 0)
+        time.sleep(.08)
+        ui.keybd_event(code, 0, 2, 0)
+        if ctrl:
+            ui.keybd_event(0x11, 0, 2, 0)
+        time.sleep(.08)
+
+    window = visible(pid)[0]
+    thread = ui.GetWindowThreadProcessId(window, None)
+    ui.GetKeyboardLayout.restype = w.HANDLE
+    ui.LoadKeyboardLayoutW.restype = w.HANDLE
+    original = ui.GetKeyboardLayout(thread)
+    added = 'zh-CN' not in languages('(Get-WinUserLanguageList).LanguageTag').splitlines()
+    try:
+        if added:
+            languages("$list=Get-WinUserLanguageList; $list.Add('zh-CN'); "
+                      "Set-WinUserLanguageList $list -Force")
+            time.sleep(3)
+        focus(pid)
+        layout = ui.LoadKeyboardLayoutW('00000804', 0)
+        if layout:
+            ui.PostMessageW(window, 0x0050, 0, layout)  # WM_INPUTLANGCHANGEREQUEST
+            time.sleep(1.5)
+        current = ui.GetKeyboardLayout(thread)
+        if not current or (current & 0xffff) != 0x0804:
+            return dict(status='unavailable', source=hex(current or 0))
+        key(0x41, ctrl=True)
+        for letter in 'ZHONGWEN':
+            key(ord(letter))
+        screenshot('preedit')
+        key(0x20)
+        screenshot('committed')
+        key(0x0d)
+        return dict(source=hex(current))
+    finally:
+        ui.PostMessageW(window, 0x0050, 0, original)
+        if added:
+            languages("$list=Get-WinUserLanguageList; "
+                      "$list.Remove(($list | Where-Object LanguageTag -eq 'zh-CN')); "
+                      "Set-WinUserLanguageList $list -Force")

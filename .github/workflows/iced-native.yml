@@ -28,7 +28,7 @@ jobs:
             platform: macos-arm64
             suffix: ''
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 75
+    timeout-minutes: 200
     env:
       MACOSX_DEPLOYMENT_TARGET: '12.0'
     steps:
@@ -118,6 +118,11 @@ jobs:
           python -u scripts/desktop/compare.py
       - name: Open via the Start menu shortcut or LaunchServices
         run: python -u scripts/desktop/package.py check
+      - name: Exercise public Git, Chinese input and crash recovery
+        id: trial
+        timeout-minutes: 30
+        continue-on-error: true
+        run: python -u scripts/desktop/trial.py ${{ matrix.target }}
       - name: Keep partial measurements on failure
         if: always()
         uses: actions/upload-artifact@v4
@@ -125,11 +130,12 @@ jobs:
           name: desktop-${{ matrix.platform }}
           path: |
             comparison.json
+            trial.json
             install-check.json
             GitBoost*.png
           if-no-files-found: warn
           retention-days: 7
-      - name: Check both trays and memory for 30 minutes
+      - name: Check both trays and memory for two hours
         run: python -u scripts/desktop/compare.py --soak
       - name: Check removal and profile preservation
         if: always() && env.ICED_EXECUTABLE != ''
@@ -145,3 +151,6 @@ jobs:
             GitBoost*-after-idle.png
           if-no-files-found: warn
           retention-days: 7
+      - name: Check trial assertions after collecting residency data
+        if: always() && steps.trial.outcome == 'failure'
+        run: exit 1

@@ -207,47 +207,57 @@ def compare(iced, report):
 
 
 def soak(result):
-    # Reuse only the isolated profiles created by this same job. Run both
-    # windows hidden together so each gets a complete 30-minute idle period.
+    # Reuse only the isolated profiles created by this same job. Each half
+    # hour contains an idle period, followed by a burst of window activity.
     previous = json.loads(RESULT.read_bytes())
     assert previous['revision'] == result['revision']
     processes = {}
     path = ROOT / 'residency.json'
+
+    def cycle(name, proc):
+        ui.tray_click(proc.pid)
+        wait_for(lambda: check(proc, True), name + ' open')
+        time.sleep(2)
+        ui.close(proc.pid)
+        wait_for(lambda: check(proc, False), name + ' close')
+        time.sleep(1)
+        assert ui.tray(proc.pid)
+        result[name]['cycles'] += 1
+
     try:
         for name in ('Iced', 'Tauri'):
             assert previous[name]['unregistered']
             baseline = webkit()
             proc = psutil.Popen([str(executable(name == 'Iced')), '--background'], cwd=NATIVE)
             processes[name] = proc, baseline
-            result[name] = dict(memory={}, pid=proc.pid)
+            result[name] = dict(memory={}, pid=proc.pid, cycles=0)
             wait_for(lambda: ui.tray(proc.pid), name + ' tray', 20)
             time.sleep(10)
             assert check(proc, False)
             for _ in range(10):
-                ui.tray_click(proc.pid)
-                wait_for(lambda: check(proc, True), name + ' open')
-                time.sleep(2)
-                ui.close(proc.pid)
-                wait_for(lambda: check(proc, False), name + ' close')
-                time.sleep(1)
-            result[name]['cycles'] = 10
+                cycle(name, proc)
         start = time.monotonic()
-        for minute in range(31):
+        for minute in range(121):
             time.sleep(max(0, start + minute * 60 - time.monotonic()))
             for name, (proc, baseline) in processes.items():
                 assert check(proc, False) and ui.tray(proc.pid), name + ' lost its tray'
                 row = result[name]
                 row['trayChecks'] = minute + 1
-                if minute in (0, 1, 5, 10, 15, 20, 25, 30):
+                if minute % 5 == 0 or minute % 30 == 1:
                     stage = f'idle{minute}min'
                     print(name, flush=True)
                     measure(proc, baseline, row, stage)
                     cpu = proc.cpu_times()
                     row['memory'][stage].update(
                         elapsedSeconds=round(time.monotonic() - start, 2),
+                        completedCycles=row['cycles'],
                         cpuSeconds=round(cpu.user + cpu.system, 3),
                         threads=proc.num_threads(),
                         handles=proc.num_handles() if WIN else proc.num_fds())
+            if minute in (30, 60, 90):
+                for name, (proc, _) in processes.items():
+                    for _ in range(5):
+                        cycle(name, proc)
             path.write_text(json.dumps(result, indent=2))
         for name, (proc, _) in processes.items():
             ui.tray_click(proc.pid)

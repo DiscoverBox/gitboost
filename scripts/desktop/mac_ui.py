@@ -161,3 +161,43 @@ def capture(pid, tag):
 
 def logical_width(pid):
     return visible(pid)[0]['Width']
+
+
+def pinyin_keys(pid, screenshot):
+    import tempfile
+
+    def key(code, flags=0):
+        if AppKit.NSWorkspace.sharedWorkspace().frontmostApplication().processIdentifier() != pid:
+            raise RuntimeError('app is not in the foreground')
+        for down in (True, False):
+            event = q.CGEventCreateKeyboardEvent(None, code, down)
+            q.CGEventSetFlags(event, flags)
+            q.CGEventPost(q.kCGHIDEventTap, event)
+            time.sleep(.08)
+
+    with tempfile.TemporaryDirectory() as folder:
+        switch = Path(folder) / 'pinyin'
+        subprocess.run(['clang', Path(__file__).with_name('pinyin.c'), '-framework', 'Carbon',
+                        '-o', switch], check=True, timeout=30)
+
+        def source(*args):
+            return subprocess.check_output([switch, *args], text=True, timeout=10).strip()
+
+        original = source()
+        desired = 'com.apple.inputmethod.SCIM.ITABC'
+        try:
+            source(desired)
+            time.sleep(1.5)
+            current = source()
+            if current != desired:
+                return dict(status='unavailable', source=current)
+            key(0, q.kCGEventFlagMaskCommand)
+            for code in (6, 4, 31, 45, 5, 13, 14, 45):  # zhongwen
+                key(code)
+            screenshot('preedit')
+            key(49)
+            screenshot('committed')
+            key(36)
+            return dict(source=current)
+        finally:
+            source(original)

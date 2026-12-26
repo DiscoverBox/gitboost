@@ -5,9 +5,33 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import compare
+import trial
 
 
 class Measurements(unittest.TestCase):
+    def test_live_profile_does_not_inherit_checkout_config(self):
+        with patch.dict(compare.os.environ, GIT_DIR='checkout', GIT_CONFIG_COUNT='2',
+                        GIT_CONFIG_KEY_1='url.example.insteadOf', GIT_CONFIG_VALUE_1='github'):
+            profile = Path('tmp')
+            env = trial.environment(profile)
+            self.assertNotIn('GIT_DIR', env)
+            self.assertNotIn('GIT_CONFIG_KEY_1', env)
+            self.assertEqual(env['GIT_CONFIG_GLOBAL'], str(profile / 'global.gitconfig'))
+            self.assertEqual(env['GIT_CONFIG_NOSYSTEM'], '1')
+            self.assertEqual(env['GIT_CONFIG_KEY_0'], 'credential.helper')
+            self.assertEqual(env['GIT_CONFIG_VALUE_0'], '')
+        self.assertEqual(trial.order(1), trial.order(0)[::-1])
+
+    def test_ime_requires_committed_chinese_on_disk(self):
+        with patch.object(compare, 'ui', create=True) as ui, patch.object(compare, 'screen'), \
+             patch.object(trial.time, 'sleep'):
+            ui.logical_width.return_value = 992
+            nodes = MagicMock()
+            for saved, expected in [('Trial', 'failed'), ('zhongwen', 'failed'), ('中文', 'passed')]:
+                nodes.read_bytes.return_value = json.dumps([dict(name=saved)]).encode()
+                ui.pinyin_keys.return_value = dict(source='test')
+                self.assertEqual(trial.pinyin(42, nodes)['status'], expected)
+
     def test_only_iced_uses_the_installed_executable(self):
         path = 'Programs/GitBoost Iced/gitboost-iced.exe'
         with patch.dict(compare.os.environ, ICED_EXECUTABLE=path):
@@ -35,13 +59,16 @@ class Measurements(unittest.TestCase):
             result = dict(revision='test')
             compare.soak(result)
             for name in ('Iced', 'Tauri'):
-                self.assertEqual(result[name]['trayChecks'], 31)
+                self.assertEqual(result[name]['trayChecks'], 121)
+                self.assertEqual(result[name]['cycles'], 25)
                 self.assertTrue(result[name]['reopened'])
                 self.assertEqual(result[name]['memory']['idle30min']['cpuSeconds'], 3)
+                self.assertEqual(result[name]['memory']['idle30min']['completedCycles'], 10)
+                self.assertEqual(result[name]['memory']['idle120min']['completedCycles'], 25)
             self.assertEqual(popen.call_count, 2)
-            self.assertEqual(ui.tray_click.call_count, 22)
+            self.assertEqual(ui.tray_click.call_count, 52)
             self.assertEqual(stop.call_count, 2)
-            clock.sleep.assert_any_call(1800)
+            clock.sleep.assert_any_call(7200)
 
     def test_background_launch_starts_with_a_hidden_window_on_both_platforms(self):
         # Tauri replaces the full window array with the Windows override.
