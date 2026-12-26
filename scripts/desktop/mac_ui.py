@@ -7,6 +7,7 @@ import subprocess
 import time
 
 import AppKit
+import Foundation
 import Quartz as q
 
 
@@ -192,10 +193,16 @@ def pinyin_keys(pid, screenshot):
         if not original:
             return dict(status='unverified', diagnostics=diagnostics)
         desired = 'com.apple.inputmethod.SCIM.ITABC'
+        # The trial has restarted the app. Let AppKit catch up and retain the
+        # current process before changing the system input source.
+        loop = Foundation.NSRunLoop.currentRunLoop()
+        loop.runUntilDate_(Foundation.NSDate.dateWithTimeIntervalSinceNow_(2))
+        app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+        if app is None:
+            raise RuntimeError(f'No registered application for test window (pid {pid})')
         try:
             source(desired)
             # An existing NSTextInputContext can retain its original input source.
-            app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
             app.hide()
             time.sleep(.7)
             app.unhide()
