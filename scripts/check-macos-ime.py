@@ -107,7 +107,13 @@ def run(tmp):
                 pid = proc.pid
                 try:
                     compare.wait_for(lambda: ui.visible(pid), 'test window', 20)
-                    time.sleep(2)
+                    # Refresh AppKit's process list between launches and retain
+                    # the target across the input-source change.
+                    loop = Foundation.NSRunLoop.currentRunLoop()
+                    loop.runUntilDate_(Foundation.NSDate.dateWithTimeIntervalSinceNow_(2))
+                    target = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+                    if target is None:
+                        raise RuntimeError(f'{app} window has no registered application (pid {pid})')
                     if app == 'Iced':
                         ui.focus(pid)
                         ui.click(pid, 60, 329)
@@ -127,7 +133,8 @@ def run(tmp):
                             # Some runner images disable the global shortcut.
                             method = 'TIS + reactivate window'
                             source(PINYIN)
-                            target = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+                            if proc.poll() is not None:
+                                raise RuntimeError(f'{app} exited while switching input: {proc.returncode}')
                             target.hide()
                             time.sleep(.7)
                             target.unhide()
