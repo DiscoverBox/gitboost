@@ -343,7 +343,12 @@ impl App {
             ..Default::default()
         });
         self.window = Some(id);
-        open.map(|_| Message::Opened)
+        let opened = open.map(|_| Message::Opened);
+        // On macOS a window recreated from the status item can be visible
+        // without activating the application. Request focus once it is visible.
+        #[cfg(target_os = "macos")]
+        let opened = opened.chain(window::gain_focus(id));
+        opened
     }
 
     fn subscription(&self) -> Subscription<Message> {

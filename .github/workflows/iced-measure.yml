@@ -35,7 +35,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           revision=$(git log -1 --format=%H -- src-iced src-tauri src .github/workflows/iced-native.yml)
-          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/iced-native.yml/runs?head_sha=$revision&event=push" --jq '.workflow_runs[0].id')
+          for i in {1..10}; do
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/iced-native.yml/runs?head_sha=$revision&event=push" --jq '.workflow_runs[0].id')
+            if [ -n "$run" ] && [ "$run" != null ]; then break; fi
+            sleep 5
+          done
           test -n "$run" && test "$run" != null || exit 1
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
           echo "run=$run" >> "$GITHUB_OUTPUT"

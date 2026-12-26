@@ -55,7 +55,7 @@ def click(pid, x, y):
     for w in q.CGWindowListCopyWindowInfo(q.kCGWindowListOptionOnScreenOnly, q.kCGNullWindowID):
         r = w['kCGWindowBounds']
         if (r['X'] <= px < r['X'] + r['Width'] and r['Y'] <= py < r['Y'] + r['Height']
-                and w.get('kCGWindowAlpha', 1) > 0 and w['kCGWindowLayer'] >= 0):
+                and w.get('kCGWindowAlpha', 1) > 0 and w['kCGWindowLayer'] == 0):
             if w['kCGWindowOwnerPID'] != pid:
                 raise RuntimeError(f'click obstructed at {px}, {py} in {b}')
             mouse(px, py)
@@ -117,7 +117,8 @@ def cleanup(name, exe):
 
 
 def diagnosis(pid):
-    return dict(windows=windows(pid), canPostEvents=bool(q.CGPreflightPostEventAccess()))
+    return dict(windows=windows(pid), canPostEvents=bool(q.CGPreflightPostEventAccess()),
+                foreground=AppKit.NSWorkspace.sharedWorkspace().frontmostApplication().processIdentifier() == pid)
 
 
 def capture(pid, tag):
@@ -126,3 +127,7 @@ def capture(pid, tag):
             path = Path(__file__).resolve().parents[2] / f'{tag}.png'
             subprocess.run(['screencapture', '-x', '-o', '-l', str(w['kCGWindowNumber']), str(path)], timeout=8)
             break
+
+
+def logical_width(pid):
+    return visible(pid)[0]['Width']

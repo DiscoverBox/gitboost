@@ -134,3 +134,10 @@ def capture(pid, tag):
     from PIL import ImageGrab
     from pathlib import Path
     ImageGrab.grab(window=visible(pid)[0].value).save(Path(__file__).resolve().parents[2] / f'{tag}.png')
+
+
+def logical_width(pid):
+    handle = visible(pid)[0]
+    r = w.RECT()
+    ui.GetClientRect(handle, c.byref(r))
+    return r.right * 96 / ui.GetDpiForWindow(handle)

@@ -99,7 +99,9 @@ def toggle(pid, name, expected):
     ui.click(pid, 60, 340)
     time.sleep(1)
     screen(pid, name + ('-enable' if expected else '-disable'))
-    ui.click(pid, -76, 279)
+    # The WebView uses narrower page padding below 1080 logical pixels.
+    tight = name == 'GitBoost' and ui.logical_width(pid) <= 1080
+    ui.click(pid, -56 if tight else -76, 279)
     time.sleep(1.5)
     if bool(ui.startup(name)) != expected:
         screen(pid, name + '-unexpected')
