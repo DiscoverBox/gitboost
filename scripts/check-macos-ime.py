@@ -44,7 +44,9 @@ def reference(path):
             app.sendEvent_(event)
         app.updateWindows()
         editor = field.currentEditor()
-        path.write_text(editor.string() if editor else field.stringValue(), encoding='utf-8')
+        tmp = path.with_suffix('.tmp')
+        tmp.write_text(editor.string() if editor else field.stringValue(), encoding='utf-8')
+        tmp.replace(path)
 
 
 def key(pid, code, flags=0):
@@ -78,8 +80,8 @@ def run(tmp):
         # Register the input method before either process starts.
         source(PINYIN)
         time.sleep(3)
-        for mode in ('selected', 'shortcut'):
-            for app in ('Cocoa', 'Iced'):
+        for mode in ('selected', 'switch'):
+            for app in ('Iced', 'Cocoa'):
                 tag = f'Input-{mode}-{app}'
                 source(PINYIN if mode == 'selected' else original)
                 time.sleep(1)
@@ -103,9 +105,7 @@ def run(tmp):
                         ui.click(pid, -inset - 28, 590)
                         time.sleep(1)
                     key(pid, 0, q.kCGEventFlagMaskCommand)
-                    if mode == 'shortcut':
-                        key(pid, 49, q.kCGEventFlagMaskControl)
-                    else:
+                    if mode == 'switch':
                         source(PINYIN)
                     time.sleep(2)
                     current = source()
@@ -116,10 +116,17 @@ def run(tmp):
                     key(pid, 49)
                     time.sleep(1)
                     ui.capture(pid, tag+'-commit')
-                    key(pid, 36)
-                    time.sleep(2)
-                    saved = ref.read_text() if app == 'Cocoa' else json.loads(nodes.read_bytes())[0]['name']
-                    result = dict(mode=mode, app=app, source=current, saved=saved, passed=saved == '中文')
+                    if app == 'Cocoa':
+                        # The reference has no save action. Read the active field after selection.
+                        value = ref.read_text()
+                    else:
+                        assert json.loads(nodes.read_bytes())[0]['name'] == 'Trial'
+                        key(pid, 36)
+                        time.sleep(2)
+                        ui.capture(pid, tag+'-saved')
+                        value = json.loads(nodes.read_bytes())[0]['name']
+                    result = dict(mode=mode, app=app, source=current, value=value,
+                                  passed=current == PINYIN and value == '中文')
                     print(result, flush=True)
                     results.append(result)
                     OUTPUT.write_text(json.dumps(results, indent=2))
@@ -128,8 +135,7 @@ def run(tmp):
                     time.sleep(.8)
     finally:
         source(original)
-    assert any(all(r['passed'] for r in results if r['mode'] == mode)
-               for mode in ('selected', 'shortcut'))
+    assert len(results) == 4 and all(r['passed'] for r in results)
 
 
 if __name__ == '__main__':
