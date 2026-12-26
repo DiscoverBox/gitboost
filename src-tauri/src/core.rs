@@ -4599,6 +4599,32 @@ pub(crate) mod tests {
         core.acknowledge_consent().unwrap();
         drop(core);
 
+        // Fetch only the Git objects of actions/checkout's test-data/v2/lfs
+        // fixture before routing starts. Checkout must download the LFS object.
+        let lfs_repo = directory.path().join("lfs");
+        git(directory.path(), &["init", "-q", "lfs"]);
+        git(
+            &lfs_repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/actions/checkout.git",
+            ],
+        );
+        git(
+            &lfs_repo,
+            &[
+                "fetch",
+                "--depth=1",
+                "--no-tags",
+                "origin",
+                "c31ea53e3dcfe10e3cda3764d73db91824e12ab0",
+            ],
+        );
+        git(&lfs_repo, &["lfs", "install", "--local"]);
+        let pointer = git(&lfs_repo, &["show", "FETCH_HEAD:lfs-file.bin"]);
+
         // Confirmation must survive a real reload.
         let core = AppCore::new(root.clone()).unwrap();
         assert!(core.settings().unwrap().consent_acknowledged_at.is_some());
@@ -4703,8 +4729,8 @@ pub(crate) mod tests {
         );
         assert_eq!(response.headers()["cache-control"], "no-store");
 
-        let lfs = "octocat/Hello-World.git/info/lfs";
-        let env = git(&first, &["lfs", "env"]);
+        let lfs = "actions/checkout.git/info/lfs";
+        let env = git(&lfs_repo, &["lfs", "env"]);
         assert!(env.contains(&format!("{base}/{lfs}")), "{env}");
         let batch = http
             .post(format!("{base}/{lfs}/objects/batch"))
@@ -4717,6 +4743,13 @@ pub(crate) mod tests {
             batch.headers()["location"],
             format!("https://github.com/{lfs}/objects/batch")
         );
+        git(&lfs_repo, &["checkout", "--detach", "FETCH_HEAD"]);
+        git(&lfs_repo, &["lfs", "fsck", "--objects", "HEAD"]);
+        assert_eq!(
+            git(&lfs_repo, &["lfs", "pointer", "--file=lfs-file.bin"]),
+            pointer
+        );
+        eprintln!("Verified LFS checkout against committed pointer: {pointer}");
 
         space_mirror_requests();
         let missing = format!(
