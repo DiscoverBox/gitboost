@@ -280,6 +280,13 @@ mod tests {
 
     #[test]
     fn stop_waits_until_the_listener_is_released() {
+        // Keep the immediate rebind independent of concurrent Git process creation.
+        if crate::core::tests::rerun_with_isolated_git(
+            "mcp::tests::stop_waits_until_the_listener_is_released",
+            "GITBOOST_MCP_STOP_CHILD",
+        ) {
+            return;
+        }
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
