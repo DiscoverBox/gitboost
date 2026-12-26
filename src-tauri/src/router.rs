@@ -9,6 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
     Router,
 };
+use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,
@@ -18,60 +19,104 @@ use std::{
 };
 use tokio::sync::{oneshot, OnceCell, Semaphore};
 
+const RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 // Bound the number of Git subprocesses a burst of loopback requests can start.
 static PROBES: Semaphore = Semaphore::const_new(8);
 
 struct CacheEntry {
-    readable: bool,
+    // A successful probe alone does not identify a Git operation. Record
+    // when this listener actually routed a read, including cache hits.
+    last_redirect: Option<Mutex<DateTime<Utc>>>,
     checked_at: Instant,
+    ttl: Duration,
 }
+
+pub type Recheck = Arc<dyn Fn(String) + Send + Sync>;
 
 struct Discovery {
     node: NodeDefinition,
+    on_probe_failure: Option<Recheck>,
+    last_recheck: Mutex<Option<Instant>>,
     cache: Mutex<HashMap<String, Arc<OnceCell<CacheEntry>>>>,
 }
 
 impl Discovery {
+    fn new(node: NodeDefinition, on_probe_failure: Option<Recheck>) -> Self {
+        Self {
+            node,
+            on_probe_failure,
+            last_recheck: Mutex::default(),
+            cache: Mutex::default(),
+        }
+    }
+
+    fn request_recheck(&self) -> Option<String> {
+        let mut last = self.last_recheck.lock();
+        if last.is_some_and(|at| at.elapsed() < RECHECK_INTERVAL) {
+            return None;
+        }
+        *last = Some(Instant::now());
+        Some(self.node.id.clone())
+    }
+
     async fn readable(&self, repository: String) -> bool {
-        // Concurrent fetches for one repository share a probe. Other repositories
-        // never wait on this lock while Git is running.
+        // Share one probe per repository. Never hold the cache lock across Git.
         let entry = {
             let mut cache = self.cache.lock();
-            if let Some(entry) = cache.get(&repository).and_then(|cell| cell.get()) {
-                if entry.checked_at.elapsed() < CACHE_TTL {
-                    return entry.readable;
-                }
+            if !cache.contains_key(&repository)
+                || cache[&repository]
+                    .get()
+                    .is_some_and(|e| e.checked_at.elapsed() >= e.ttl)
+            {
+                cache.retain(|_, cell| {
+                    cell.get().map_or_else(
+                        || Arc::strong_count(cell) > 1,
+                        |entry| entry.checked_at.elapsed() < entry.ttl,
+                    )
+                });
             }
-            cache.retain(|_, cell| {
-                cell.get().map_or_else(
-                    || Arc::strong_count(cell) > 1,
-                    |entry| entry.checked_at.elapsed() < CACHE_TTL,
-                )
-            });
             cache.entry(repository.clone()).or_default().clone()
         };
-        entry
+        let result = entry
             .get_or_try_init(|| async {
                 let permit = PROBES.try_acquire()?;
                 let node = self.node.clone();
-                let readable = tokio::task::spawn_blocking(move || {
+                let probe = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    matches!(
-                        git::probe_repository_with_timeout(&node, &repository, PROBE_TIMEOUT),
-                        Ok(RepositoryProbeStatus::Readable)
-                    )
+                    git::probe_repository_with_timeout(&node, &repository, PROBE_TIMEOUT)
                 })
-                .await
-                .unwrap_or(false);
+                .await;
+                let transport_failure = matches!(probe, Ok(Err(git::GitFailure::Transport(_))));
+                if transport_failure {
+                    if let Some(notify) = &self.on_probe_failure {
+                        if let Some(id) = self.request_recheck() {
+                            notify(id);
+                        }
+                    }
+                }
                 Ok::<_, tokio::sync::TryAcquireError>(CacheEntry {
-                    readable,
+                    last_redirect: matches!(probe, Ok(Ok(RepositoryProbeStatus::Readable)))
+                        .then(|| Mutex::new(Utc::now())),
                     checked_at: Instant::now(),
+                    ttl: if transport_failure {
+                        RECHECK_INTERVAL
+                    } else {
+                        CACHE_TTL
+                    },
                 })
             })
-            .await
-            .is_ok_and(|entry| entry.readable)
+            .await;
+        if let Ok(CacheEntry {
+            last_redirect: Some(at),
+            ..
+        }) = result
+        {
+            *at.lock() = Utc::now();
+            return true;
+        }
+        false
     }
 }
 
@@ -141,23 +186,43 @@ async fn redirect(State(state): State<Arc<Discovery>>, method: Method, uri: Uri)
 
 // Each listener owns one verified node and its cache. Replacing the listener
 // also discards any late probe results for the previous node.
-#[derive(Debug)]
 pub struct DiscoveryRouter {
     pub port: u16,
-    pub rewrite_base: String,
+    state: Arc<Discovery>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl DiscoveryRouter {
-    pub fn start(node: &NodeDefinition) -> Result<Self, String> {
+    pub fn node(&self) -> &NodeDefinition {
+        &self.state.node
+    }
+
+    pub fn failed_read(&self, trace: &crate::usage::CompletedTrace) -> Option<String> {
+        let path = trace
+            .effective_url
+            .strip_prefix(&format!("http://127.0.0.1:{}/", self.port))?;
+        let repository = repository_path(path.strip_suffix('/').unwrap_or(path))?;
+        let mut cache = self.state.cache.lock();
+        let entry = cache.get(&repository)?.get()?;
+        let redirected = *entry.last_redirect.as_ref()?.lock();
+        let elapsed = redirected
+            .signed_duration_since(trace.occurred_at)
+            .to_std()
+            .ok()?;
+        if elapsed.as_millis() > u128::from(trace.duration_ms) {
+            return None;
+        }
+        // Never send the next Git command back to a cached failed destination.
+        cache.remove(&repository);
+        self.state.request_recheck()
+    }
+
+    pub fn start(node: &NodeDefinition, on_probe_failure: Option<Recheck>) -> Result<Self, String> {
         if !node.enabled || normalize_rewrite_base(&node.rewrite_base)? != node.rewrite_base {
             return Err("自动发现需要有效的 HTTPS 加速节点".into());
         }
-        let state = Arc::new(Discovery {
-            node: node.clone(),
-            cache: Mutex::default(),
-        });
+        let state = Arc::new(Discovery::new(node.clone(), on_probe_failure));
         Self::listen(state).map_err(|error| format!("无法启动本机自动发现服务：{error}"))
     }
 
@@ -172,8 +237,7 @@ impl DiscoveryRouter {
             let _guard = runtime.enter();
             tokio::net::TcpListener::from_std(listener)?
         };
-        let rewrite_base = state.node.rewrite_base.clone();
-        let app = Router::new().fallback(redirect).with_state(state);
+        let app = Router::new().fallback(redirect).with_state(state.clone());
         let (stop, stopped) = oneshot::channel();
         let thread = thread::Builder::new()
             .name("gitboost-router".into())
@@ -188,7 +252,7 @@ impl DiscoveryRouter {
             })?;
         Ok(Self {
             port,
-            rewrite_base,
+            state,
             stop: Some(stop),
             thread: Some(thread),
         })
@@ -241,13 +305,13 @@ mod tests {
         };
         std::fs::create_dir_all(&repo).unwrap();
         git(&["init", "-q"]);
-        let state = Discovery {
-            node: NodeDefinition {
+        let state = Discovery::new(
+            NodeDefinition {
                 rewrite_base: url::Url::from_directory_path(dir.path()).unwrap().into(),
                 ..NodeDefinition::fastgit()
             },
-            cache: Mutex::default(),
-        };
+            None,
+        );
         let key = "https://github.com/org/project.git";
         let other = "https://github.com/org/project-private.git";
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -288,6 +352,88 @@ mod tests {
     }
 
     #[test]
+    fn real_git_rechecks_only_failed_mirror_redirects_and_drops_the_cached_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("org/visible.git");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = || {
+            let mut cmd = Command::new("git");
+            cmd.current_dir(dir.path())
+                .env("GIT_CONFIG_GLOBAL", dir.path().join("global"))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("NO_PROXY", "127.0.0.1");
+            cmd
+        };
+        assert!(git()
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(git()
+            .current_dir(&repo)
+            .args([
+                "-c",
+                "user.name=GitBoost",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "initial"
+            ])
+            .status()
+            .unwrap()
+            .success());
+        let node = NodeDefinition {
+            rewrite_base: url::Url::from_directory_path(dir.path()).unwrap().into(),
+            ..NodeDefinition::fastgit()
+        };
+        let router = DiscoveryRouter::listen(Arc::new(Discovery::new(node.clone(), None))).unwrap();
+        let failed = |name: &str| {
+            let path = dir.path().join("events.json");
+            let output = git()
+                .env("GIT_TRACE2_EVENT", &path)
+                // Make Git fail on the real 302, without contacting GitHub.
+                .args([
+                    "-c",
+                    "http.followRedirects=false",
+                    "ls-remote",
+                    &format!("http://127.0.0.1:{}/org/{name}.git", router.port),
+                ])
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            let mut assembler = crate::usage::TraceAssembler::default();
+            let trace = std::fs::read(&path)
+                .unwrap()
+                .split(|b| *b == b'\n')
+                .find_map(|line| assembler.ingest(line))
+                .expect("real remote-http trace");
+            std::fs::remove_file(path).unwrap();
+            assert_ne!(trace.exit_code, 0);
+            trace
+        };
+        let failed_direct = failed("visible-private");
+        assert_eq!(router.failed_read(&failed_direct), None);
+        let failed_mirror = failed("visible");
+        assert_eq!(router.failed_read(&failed_mirror), Some(node.id));
+        assert_eq!(router.failed_read(&failed_mirror), None);
+        assert!(!router
+            .state
+            .cache
+            .lock()
+            .contains_key("https://github.com/org/visible.git"));
+        assert_eq!(
+            router.failed_read(&failed("visible")),
+            None,
+            "burst must be coalesced"
+        );
+    }
+
+    #[test]
     fn rejects_untrusted_targets_and_never_probes_writes() {
         // Check immediate socket release in a process that isn't concurrently
         // spawning Git children which can inherit the listening descriptor.
@@ -297,10 +443,7 @@ mod tests {
         ) {
             return;
         }
-        let state = Arc::new(Discovery {
-            node: NodeDefinition::fastgit(),
-            cache: Mutex::default(),
-        });
+        let state = Arc::new(Discovery::new(NodeDefinition::fastgit(), None));
         let router = DiscoveryRouter::listen(state.clone()).unwrap();
         let address = format!("127.0.0.1:{}", router.port);
         let base = format!("http://{address}");
@@ -366,13 +509,15 @@ mod tests {
     fn slow_mirror_falls_back_after_one_short_probe() {
         let silent = TcpListener::bind("127.0.0.1:0").unwrap();
         // A bound TCP socket without an accept loop exercises the real timeout.
-        let router = DiscoveryRouter::listen(Arc::new(Discovery {
-            node: NodeDefinition {
-                rewrite_base: format!("http://{}/", silent.local_addr().unwrap()),
-                ..NodeDefinition::fastgit()
-            },
-            cache: Mutex::default(),
-        }))
+        let (tx, rx) = std::sync::mpsc::channel();
+        let node = NodeDefinition {
+            rewrite_base: format!("http://{}/", silent.local_addr().unwrap()),
+            ..NodeDefinition::fastgit()
+        };
+        let router = DiscoveryRouter::listen(Arc::new(Discovery::new(
+            node.clone(),
+            Some(Arc::new(move |id| tx.send(id).unwrap())),
+        )))
         .unwrap();
         let path = "/owner/repo/info/refs?service=git-upload-pack";
         let start = Instant::now();
@@ -384,6 +529,7 @@ mod tests {
             response.headers()[header::LOCATION],
             format!("https://github.com{path}")
         );
+        assert_eq!(rx.try_recv().unwrap(), node.id);
         assert!(start.elapsed() >= PROBE_TIMEOUT && start.elapsed() < Duration::from_secs(6));
     }
 }

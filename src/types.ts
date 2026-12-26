@@ -125,7 +125,6 @@ export interface UsageEvent {
 export interface UsageLogSnapshot {
   enabled: boolean;
   listening: boolean;
-  configured: boolean;
   events: UsageEvent[];
   storagePath: string;
 }

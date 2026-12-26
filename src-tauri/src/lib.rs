@@ -494,8 +494,8 @@ fn install_tray(app: &tauri::App) -> tauri::Result<()> {
             "toggle" => {
                 let core = app.state::<AppCore>();
                 let current_enabled = core
-                    .snapshot()
-                    .map(|state| state.settings.acceleration_enabled)
+                    .settings()
+                    .map(|settings| settings.acceleration_enabled)
                     .unwrap_or(false);
                 match core.set_acceleration(!current_enabled, false) {
                     Ok(state) => {
@@ -582,11 +582,12 @@ fn start_health_monitor(app: tauri::AppHandle) {
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
             let core = app.state::<AppCore>();
-            let minutes = core
-                .snapshot()
-                .map(|state| state.settings.health_check_minutes)
-                .unwrap_or(0);
-            let needs_initial_discovery = initial_discovery_pending
+            let Ok(settings) = core.settings() else {
+                continue;
+            };
+            let minutes = settings.health_check_minutes;
+            let needs_initial_discovery = minutes != 0
+                && initial_discovery_pending
                 && core.needs_background_node_discovery().unwrap_or(false);
             if !health_check_due(minutes, last_check.elapsed(), needs_initial_discovery) {
                 continue;
@@ -656,7 +657,14 @@ pub fn run() {
     #[cfg(target_os = "macos")]
     let autostart = autostart.macos_launcher(MacosLauncher::LaunchAgent);
 
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "windows")]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _| {
+        if !is_background_launch(args.into_iter().map(OsString::from)) {
+            reveal_main(app);
+        }
+    }));
+    let app = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(autostart.build())
         .setup(move |app| {
@@ -664,12 +672,16 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .map_err(|error| format!("无法定位应用数据目录：{error}"))?;
-            let Some(core) = core::AppCore::open(data_dir)
+            let Some(mut core) = core::AppCore::open(data_dir)
                 .map_err(|error| format!("GitBoost 初始化失败：{error}"))?
             else {
                 app.handle().exit(0);
                 return Ok(());
             };
+            let handle = app.handle().clone();
+            core.on_probe_failure = Some(Arc::new(move |id| {
+                start_failed_node_recheck(handle.clone(), id)
+            }));
             app.manage(Arc::new(core));
             app.manage(Arc::new(mcp::McpServer::default()));
             let handle = app.handle().clone();
@@ -682,7 +694,7 @@ pub fn run() {
             install_tray(app)?;
             start_system_node_monitor(app.handle().clone());
             start_health_monitor(app.handle().clone());
-            if app.state::<AppCore>().snapshot()?.settings.mcp_enabled {
+            if app.state::<AppCore>().settings()?.mcp_enabled {
                 let app = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     if let Err(error) = start_mcp(&app).await {

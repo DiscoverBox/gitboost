@@ -31,6 +31,12 @@ jobs:
           node-version: 22
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Verify Windows tray relaunch with two real processes
+        shell: pwsh
+        run: |
+          cargo build --locked --manifest-path src-tauri/Cargo.toml --bin GitBoost
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/test-windows-relaunch.ps1 -Executable ./src-tauri/target/debug/GitBoost.exe
       - if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: npm run test:integration
 

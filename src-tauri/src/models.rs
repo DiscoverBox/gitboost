@@ -281,7 +281,6 @@ pub struct UsageEvent {
 pub struct UsageLogSnapshot {
     pub enabled: bool,
     pub listening: bool,
-    pub configured: bool,
     pub events: Vec<UsageEvent>,
     pub storage_path: String,
 }

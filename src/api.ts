@@ -52,7 +52,6 @@ const browserMock: AppSnapshot = {
 const browserUsageMock: UsageLogSnapshot = {
   enabled: true,
   listening: true,
-  configured: false,
   events: [],
   storagePath: "~/Library/Application Support/pro.gitboost.desktop/logs/usage.jsonl",
 };

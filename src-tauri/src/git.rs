@@ -97,11 +97,11 @@ pub fn test_node(node: &NodeDefinition, previous: &HealthSummary) -> HealthSumma
                 next.consecutive_failures = next.consecutive_failures.saturating_add(1);
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 let stdout = String::from_utf8_lossy(&output.stdout);
-                next.failure_reason = Some(classify_failure(&format!("{stderr}\n{stdout}")));
+                next.failure_reason = Some(classify_failure(&format!("{stderr}\n{stdout}")).into());
             }
             Err(error) => {
                 next.consecutive_failures = next.consecutive_failures.saturating_add(1);
-                next.failure_reason = Some(error);
+                next.failure_reason = Some(error.into());
             }
         }
     }
@@ -140,14 +140,14 @@ pub fn probe_repository(
     node: &NodeDefinition,
     repository_url: &str,
 ) -> Result<RepositoryProbeStatus, String> {
-    probe_repository_with_timeout(node, repository_url, COMMAND_TIMEOUT)
+    probe_repository_with_timeout(node, repository_url, COMMAND_TIMEOUT).map_err(Into::into)
 }
 
 pub fn probe_repository_with_timeout(
     node: &NodeDefinition,
     repository_url: &str,
     timeout: Duration,
-) -> Result<RepositoryProbeStatus, String> {
+) -> Result<RepositoryProbeStatus, GitFailure> {
     let config = format!("url.{}.insteadOf=https://github.com/", node.rewrite_base);
     let output = run_git_with_environment(
         ["-c", config.as_str(), "ls-remote", repository_url, "HEAD"],
@@ -180,38 +180,71 @@ fn valid_ls_remote(bytes: &[u8]) -> bool {
     })
 }
 
-fn classify_failure(raw: &str) -> String {
-    let lower = raw.to_lowercase();
-    let summary = if lower.contains("timed out") || lower.contains("timeout") {
-        "连接超时"
-    } else if lower.contains("could not resolve host")
-        || lower.contains("name or service not known")
-    {
-        "DNS 解析失败"
-    } else if lower.contains("ssl") || lower.contains("tls") || lower.contains("certificate") {
-        "TLS 连接失败"
-    } else if lower.contains("authentication") || lower.contains("terminal prompts disabled") {
-        "节点要求认证，不符合公开 Smart HTTP"
-    } else if lower.contains("redirect") {
-        "重定向异常"
-    } else if lower.contains("html") || lower.contains("content-type") {
-        "返回网页内容，不支持 Git Smart HTTP"
-    } else if lower.contains("repository not found") || lower.contains("not found") {
-        "测试仓库无法访问，节点可能不兼容 Smart HTTP"
-    } else if lower.contains("failed to connect") || lower.contains("connection refused") {
-        "无法连接节点"
-    } else {
-        "Git Smart HTTP 检测失败"
-    };
+// Only transport errors are evidence for a node recheck. Repository errors
+// (including anonymous authentication failures) stay local to this lookup.
+#[derive(Debug)]
+pub enum GitFailure {
+    Transport(String),
+    Other(String),
+}
+
+impl From<String> for GitFailure {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<GitFailure> for String {
+    fn from(failure: GitFailure) -> Self {
+        match failure {
+            GitFailure::Transport(message) | GitFailure::Other(message) => message,
+        }
+    }
+}
+
+fn classify_failure(raw: &str) -> GitFailure {
+    use GitFailure::{Other, Transport};
+    let lower = raw.to_ascii_lowercase();
     let detail = sanitize_line(
         raw.lines()
             .find(|line| !line.trim().is_empty())
             .unwrap_or_default(),
     );
-    if detail.is_empty() {
-        summary.into()
+    let message = |summary: &str| {
+        if detail.is_empty() {
+            summary.to_owned()
+        } else {
+            format!("{summary}：{detail}")
+        }
+    };
+    // Do not classify a repository name such as "org/timeout" as an outage.
+    let reason = lower
+        .rsplit_once("': ")
+        .map_or(lower.as_str(), |(_, reason)| reason);
+    if reason.contains("authentication") || reason.contains("terminal prompts disabled") {
+        Other(message("节点要求认证，不符合公开 Smart HTTP"))
+    } else if reason.contains("not found") || reason.contains("returned error: 4") {
+        Other(message("测试仓库无法访问，节点可能不兼容 Smart HTTP"))
+    } else if reason.contains("timed out") || reason.contains("timeout") {
+        Transport(message("连接超时"))
+    } else if reason.contains("could not resolve host")
+        || reason.contains("name or service not known")
+    {
+        Transport(message("DNS 解析失败"))
+    } else if reason.contains("ssl") || reason.contains("tls") || reason.contains("certificate") {
+        Transport(message("TLS 连接失败"))
+    } else if reason.contains("failed to connect")
+        || reason.contains("connection refused")
+        || reason.contains("connection reset")
+        || reason.contains("returned error: 5")
+    {
+        Transport(message("无法连接节点"))
+    } else if reason.contains("redirect") {
+        Other(message("重定向异常"))
+    } else if reason.contains("html") || reason.contains("content-type") {
+        Other(message("返回网页内容，不支持 Git Smart HTTP"))
     } else {
-        format!("{summary}：{detail}")
+        Other(message("Git Smart HTTP 检测失败"))
     }
 }
 
@@ -923,7 +956,7 @@ fn run_git<const N: usize>(
     current_dir: Option<&Path>,
     timeout: Duration,
 ) -> Result<Output, String> {
-    run_git_with_environment(args, current_dir, timeout, GitEnvironment::User)
+    run_git_with_environment(args, current_dir, timeout, GitEnvironment::User).map_err(Into::into)
 }
 
 fn run_git_with_environment<const N: usize>(
@@ -931,7 +964,7 @@ fn run_git_with_environment<const N: usize>(
     current_dir: Option<&Path>,
     timeout: Duration,
     environment: GitEnvironment,
-) -> Result<Output, String> {
+) -> Result<Output, GitFailure> {
     let isolation = match environment {
         GitEnvironment::User => None,
         GitEnvironment::AnonymousProbe => {
@@ -962,6 +995,7 @@ fn run_git_with_environment<const N: usize>(
             }
         }
         command
+            .env("LC_ALL", "C")
             .env_remove("SSH_ASKPASS")
             .env_remove("SSH_ASKPASS_REQUIRE")
             .env_remove("NETRC")
@@ -998,13 +1032,16 @@ fn run_git_with_environment<const N: usize>(
     {
         Some(_) => child
             .wait_with_output()
-            .map_err(|error| format!("读取 Git 输出失败：{error}")),
+            .map_err(|error| GitFailure::Other(format!("读取 Git 输出失败：{error}"))),
         None => {
             // A remote helper can keep the pipe open after Git is killed.
             // Draining it here would defeat the anonymous probe timeout.
             let _ = child.kill();
             let _ = child.wait();
-            Err(format!("Git 命令超时（{} 秒）", timeout.as_secs()))
+            Err(GitFailure::Transport(format!(
+                "Git 命令超时（{} 秒）",
+                timeout.as_secs()
+            )))
         }
     }
 }

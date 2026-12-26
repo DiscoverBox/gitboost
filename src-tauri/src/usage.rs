@@ -73,10 +73,16 @@ impl TraceAssembler {
                     pending.command = name;
                 }
             }
-            "child_start" if event.child_class.as_deref() == Some("remote-https") => {
+            "child_start"
+                if matches!(
+                    event.child_class.as_deref(),
+                    Some("remote-https" | "remote-http")
+                ) =>
+            {
                 if let (Some(pending), Some(argv)) = (self.pending.get_mut(&root), event.argv) {
-                    pending.effective_url =
-                        argv.into_iter().rev().find(|arg| looks_like_https(arg));
+                    pending.effective_url = argv.into_iter().last().filter(|arg| {
+                        looks_like_https(arg) || arg.starts_with("http://127.0.0.1:")
+                    });
                 }
             }
             "exit" if is_root => {

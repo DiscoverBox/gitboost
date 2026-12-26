@@ -286,6 +286,9 @@ function Overview({ snapshot, busy, nodeTestProgress, nodeTestRunning, run, go }
       </section>
 
       {!snapshot.environment.gitAvailable && <div className="notice notice--danger"><strong>未检测到系统 Git</strong><p>请先安装 Git（Windows 推荐 Git for Windows），然后再开启加速。</p></div>}
+      {!snapshot.settings.accelerationEnabled && snapshot.settings.consentAcknowledgedAt && !confirmed && (
+        <div className="notice notice--warning"><strong>自动发现需要单独确认</strong><p>当前加速已关闭。升级后，点击“开启加速”并确认隐私提示即可恢复。只想使用原有清单时，可先在“路由清单”关闭自动发现。</p></div>
+      )}
       {discovery && snapshot.environment.discoveryWarning && <div className="notice notice--warning"><strong>自动发现公开仓库</strong><p>{snapshot.environment.discoveryWarning}</p></div>}
       {snapshot.environment.trace2TargetOverridden && <div className="notice notice--danger"><strong>GitBoost 的 Trace2 接入已失效</strong><p>其他工具覆盖了当前 target，自动故障切换和使用日志无法工作。</p><Button tone="quiet" busy={busy === "trace2-restore"} onClick={() => apply("trace2-restore", false, "已关闭加速并恢复现有 Trace2")}>恢复现有 Trace2</Button></div>}
       {snapshot.environment.conflictScanError ? <div className="notice notice--danger"><strong>URL 重写冲突检查失败</strong><p>{snapshot.environment.conflictScanError}</p><Button tone="quiet" onClick={() => go("diagnostics")}>查看诊断</Button></div> : snapshot.environment.conflicts > 0 && <div className="notice notice--warning"><strong>发现 {snapshot.environment.conflicts} 条 URL 重写冲突</strong><p>GitBoost 不会覆盖它们。请先到环境诊断查看来源。</p><Button tone="quiet" onClick={() => go("diagnostics")}>查看诊断</Button></div>}
@@ -579,13 +582,14 @@ function UsageLogs({ snapshot, busy, run }: { snapshot: AppSnapshot; busy: strin
     ].join("\t")).join("\n");
     navigator.clipboard.writeText(text);
   };
-  const auditActive = Boolean(usage?.enabled && usage.listening && usage.configured);
+  const configured = usage?.enabled && snapshot.environment.includeRegistered;
+  const auditActive = configured && usage.listening && !snapshot.environment.trace2TargetOverridden;
   return (
     <div className="page">
       <PageHeader eyebrow="实际连接" title="使用日志" description="记录 Git 实际启动的 HTTPS 远端连接，用来确认本次 clone、fetch 或 pull 究竟走了加速节点还是 GitHub 直连。" actions={<><Button onClick={copy} disabled={!usage?.events.length}>复制日志</Button><Button busy={busy === "usage-clear"} onClick={() => run("usage-clear", api.clearLogs, "本地日志已清理").then(load).catch(() => undefined)}>清空</Button></>} />
       <section className="audit-summary">
         <div><span className={`audit-light ${auditActive ? "is-on" : ""}`} /><div><small>审计状态</small><strong>{auditActive ? "正在记录" : usage?.enabled ? "等待接入" : "已关闭"}</strong></div></div>
-        <div><small>配置状态</small><strong>{usage?.configured ? "已写入 Git 全局包含项" : "开启加速后接入"}</strong></div>
+        <div><small>配置状态</small><strong>{configured ? "已写入 Git 全局包含项" : "开启加速后接入"}</strong></div>
         <div><small>本机记录</small><strong>{usage ? `${usage.events.length} 条` : "读取中…"}</strong></div>
         <Switch label="记录 Git 使用" checked={usage?.enabled ?? snapshot.settings.usageLoggingEnabled} onChange={(enabled) => run("usage-toggle", () => api.setUsageLogging(enabled), enabled ? "使用日志已开启" : "使用日志已关闭").then(load).catch(() => undefined)} />
       </section>

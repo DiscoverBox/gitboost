@@ -49,7 +49,6 @@ const HEALTH_CHECK_INTERVALS: [u32; 6] = [
     30 * 24 * 60,
 ];
 
-#[derive(Debug)]
 pub struct AppCore {
     paths: AppPaths,
     instance: fs::File,
@@ -58,6 +57,7 @@ pub struct AppCore {
     full_node_test_result: Mutex<Option<Result<Vec<NodeEntry>, String>>>,
     usage_listening: AtomicBool,
     router: Mutex<Option<DiscoveryRouter>>,
+    pub(crate) on_probe_failure: Option<crate::router::Recheck>,
     exiting: AtomicBool,
 }
 
@@ -182,6 +182,7 @@ impl AppCore {
             full_node_test_result: Mutex::new(None),
             usage_listening: AtomicBool::new(false),
             router: Mutex::new(None),
+            on_probe_failure: None,
             exiting: AtomicBool::new(false),
         };
         core.initialize()?;
@@ -261,7 +262,7 @@ impl AppCore {
         Ok(())
     }
 
-    fn settings(&self) -> Result<Settings, String> {
+    pub(crate) fn settings(&self) -> Result<Settings, String> {
         load_json(&self.paths.settings)
     }
     fn custom_nodes(&self) -> Result<Vec<NodeDefinition>, String> {
@@ -416,7 +417,7 @@ impl AppCore {
                 != Some(expected_trace2_target.as_str());
         let registered = git::include_registered(&self.paths.gitconfig);
         let port = self.router.lock().as_ref().map(|router| router.port);
-        let check = if settings.route_scope == RouteScope::Allowlist {
+        let check = if settings.discovery_requested() {
             git::check_discovery_environment(port)
         } else {
             Ok(None)
@@ -432,11 +433,12 @@ impl AppCore {
             }
             Ok(warning) => warning,
         };
+        let git_version = git::git_version();
         Ok(AppSnapshot {
             environment: EnvironmentSummary {
-                git_available: git::git_version().is_some(),
+                git_available: git_version.is_some(),
                 git_path: git::git_path(),
-                git_version: git::git_version(),
+                git_version,
                 include_registered: registered,
                 routing_active,
                 config_path: self.paths.gitconfig.display().to_string(),
@@ -1212,9 +1214,14 @@ impl AppCore {
         let discovery_port = if settings.discovery_active() {
             let node = selected.ok_or("没有通过检测的可用节点")?;
             match active.as_ref() {
-                Some(router) if router.rewrite_base == node.rewrite_base => Some(router.port),
+                Some(router)
+                    if router.node().id == node.id
+                        && router.node().rewrite_base == node.rewrite_base =>
+                {
+                    Some(router.port)
+                }
                 _ => {
-                    let router = DiscoveryRouter::start(node)?;
+                    let router = DiscoveryRouter::start(node, self.on_probe_failure.clone())?;
                     let port = router.port;
                     pending = Some(router);
                     Some(port)
@@ -1450,8 +1457,6 @@ impl AppCore {
         Ok(UsageLogSnapshot {
             enabled: settings.usage_logging_enabled,
             listening: self.usage_listening.load(Ordering::Relaxed),
-            configured: settings.usage_logging_enabled
-                && git::include_registered(&self.paths.gitconfig),
             events,
             storage_path: self.paths.logs.join("usage.jsonl").display().to_string(),
         })
@@ -1460,14 +1465,26 @@ impl AppCore {
     pub fn observe_git_operation(&self, trace: CompletedTrace) -> Result<Option<String>, String> {
         let _guard = self.lock.lock();
         let settings = self.settings()?;
+        let failed_read = trace.exit_code != 0
+            && supports_automatic_failover(&trace.command)
+            && settings.acceleration_enabled;
+        // A loopback URL can represent a private GitHub repository. Never
+        // send it to the usage log, even after a failed or stale redirect.
+        if trace.effective_url.starts_with("http://") {
+            return Ok(if failed_read && settings.discovery_active() {
+                self.router
+                    .lock()
+                    .as_ref()
+                    .and_then(|router| router.failed_read(&trace))
+            } else {
+                None
+            });
+        }
         let nodes = self.nodes()?;
         let matched_node = match_rewrite_node(&trace.effective_url, &nodes);
         let failed_node_id = matched_node
             .filter(|node| {
-                trace.exit_code != 0
-                    && supports_automatic_failover(&trace.command)
-                    && settings.acceleration_enabled
-                    && settings.current_node_id.as_deref() == Some(node.id.as_str())
+                failed_read && settings.current_node_id.as_deref() == Some(node.id.as_str())
             })
             .map(|node| node.id.clone());
         let (route, node_name) = if let Some(node) = matched_node {
@@ -3331,10 +3348,9 @@ pub(crate) mod tests {
             ..Settings::default()
         })
         .unwrap();
-        legacy
-            .as_object_mut()
-            .unwrap()
-            .remove("autoDiscoverPublicRepos");
+        for key in ["autoDiscoverPublicRepos", "discoveryConsent"] {
+            legacy.as_object_mut().unwrap().remove(key);
+        }
         atomic_write_json(&root.join("settings.json"), &legacy).unwrap();
 
         let core = AppCore::new(root.clone()).unwrap();
@@ -3344,6 +3360,13 @@ pub(crate) mod tests {
         assert!(!settings.acceleration_enabled);
         assert!(!settings.has_consent());
         assert!(core.router.lock().is_none());
+        drop(core);
+        let core = AppCore::new(root.clone()).unwrap();
+        assert!(!core.settings().unwrap().acceleration_enabled);
+        assert!(core
+            .set_acceleration(true, false)
+            .unwrap_err()
+            .contains("隐私"));
         core.acknowledge_consent().unwrap();
         drop(core);
         let restarted = AppCore::new(root).unwrap();
@@ -3352,6 +3375,27 @@ pub(crate) mod tests {
             .unwrap()
             .consent_acknowledged_at
             .is_some());
+    }
+
+    #[test]
+    fn legacy_global_consent_does_not_require_discovery_consent() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_owned();
+        let mut legacy = serde_json::to_value(Settings {
+            acceleration_enabled: true,
+            route_scope: RouteScope::Global,
+            consent_acknowledged_at: Some(Utc::now()),
+            ..Settings::default()
+        })
+        .unwrap();
+        for key in ["autoDiscoverPublicRepos", "discoveryConsent"] {
+            legacy.as_object_mut().unwrap().remove(key);
+        }
+        atomic_write_json(&root.join("settings.json"), &legacy).unwrap();
+        let core = AppCore::new(root).unwrap();
+        let settings = core.settings().unwrap();
+        assert!(settings.has_consent() && settings.acceleration_enabled);
+        assert!(!settings.discovery_active());
     }
 
     #[test]
@@ -4772,29 +4816,42 @@ pub(crate) mod tests {
             short
         );
         space_mirror_requests();
-        let traced_fetch = |command: &[&str]| {
-            let trace_file = directory.path().join(format!("{}.trace", command[0]));
+        let traced_fetch = |command: &[&str], should_succeed: bool| {
+            let trace_file = directory.path().join(format!("{}.trace", Uuid::new_v4()));
             let output = std::process::Command::new("git")
                 .args(command)
                 .current_dir(&first)
                 .env("GIT_TRACE2_EVENT", &trace_file)
                 .output()
                 .unwrap();
-            assert!(
+            assert_eq!(
                 output.status.success(),
+                should_succeed,
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
             let mut assembler = crate::usage::TraceAssembler::default();
-            for trace in fs::read(trace_file)
+            let trace = fs::read(trace_file)
                 .unwrap()
                 .split(|byte| *byte == b'\n')
-                .filter_map(|line| assembler.ingest(line))
-            {
-                assert!(core.observe_git_operation(trace).unwrap().is_none());
-            }
+                .find_map(|line| assembler.ingest(line))
+                .expect("Git must report the actual remote helper");
+            core.observe_git_operation(trace).unwrap()
         };
-        traced_fetch(&["fetch"]);
+        assert_eq!(traced_fetch(&["fetch"], true), None);
+        // A missing ref makes the actual Git command fail after the redirect.
+        // The recheck tests the public fixture independently of that ref.
+        space_mirror_requests();
+        let missing_ref = format!("refs/heads/gitboost-{}", Uuid::new_v4());
+        assert_eq!(
+            traced_fetch(&["fetch", "origin", &missing_ref], false),
+            Some(node_id.clone())
+        );
+        space_mirror_requests();
+        assert_eq!(
+            core.recheck_failed_node(&node_id).unwrap(),
+            FailoverOutcome::Unconfirmed
+        );
         assert!(core.usage_log().unwrap().events.is_empty());
         let manual = core
             .add_route(TEST_REPOSITORY)
@@ -4804,7 +4861,7 @@ pub(crate) mod tests {
             .find(|route| route.repository_url == TEST_REPOSITORY)
             .unwrap();
         space_mirror_requests();
-        traced_fetch(&["pull", "--ff-only"]);
+        assert_eq!(traced_fetch(&["pull", "--ff-only"], true), None);
         let usage = core.usage_log().unwrap();
         assert_eq!(usage.events.len(), 1);
         assert_eq!(usage.events[0].route, UsageRoute::Accelerated);
