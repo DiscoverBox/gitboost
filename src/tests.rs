@@ -141,14 +141,31 @@ fn native_picker_cancel_and_stale_results_do_not_mutate_state() {
 }
 
 #[test]
+fn disabling_background_checks_cancels_pending_discovery() {
+    let (_dir, mut app) = setup();
+    app.snapshot.as_mut().unwrap().settings.health_check_minutes = 0;
+    let _ = app.update(Message::Run(Job::CheckPool));
+    assert!(app.busy.is_none());
+}
+
+#[test]
 fn login_items_preserve_the_selected_profile_and_use_separate_mcp_ports() {
     let (_dir, app) = setup();
     let isolated = &app.services;
     let mut system = isolated.clone();
     system.system_git = true;
+    assert!(system_profile([]));
+    assert!(system_profile(["--system-git".into()]));
+    assert_eq!(system.login_item().0, "GitBoost");
+    assert_eq!(system.login_item().1, ["--background"]);
     assert_ne!(isolated.login_item().0, system.login_item().0);
-    assert_eq!(isolated.login_item().1, ["--background"]);
-    assert_eq!(system.login_item().1, ["--background", "--system-git"]);
+    assert_eq!(isolated.login_item().1, ["--background", "--isolated"]);
+    for service in [isolated, &system] {
+        assert_eq!(
+            system_profile(service.login_item().1.iter().map(Into::into)),
+            service.system_git
+        );
+    }
     assert_eq!(isolated.mcp_port(), 38477);
     assert_eq!(system.mcp_port(), 38476);
 }
@@ -184,7 +201,7 @@ fn external_changes_update_the_ui_without_overwriting_in_flight_work() {
 
 #[test]
 fn system_git_enable_and_restore_preserve_existing_config() {
-    use gitboost_iced::git;
+    use gitboost::git;
     use std::{fs, process::Command};
 
     // Run in a child so other tests and the developer's actual Git profile are unaffected.
@@ -351,6 +368,7 @@ fn consent_error_refreshes_the_snapshot_and_stays_visible() {
 #[test]
 fn render_pages_and_switch_from_sidebar() {
     let (_dir, mut app) = setup();
+    app.services.system_git = true;
     let mut renderer = Renderer::new(FONT, Pixels(16.));
     let export = std::env::var_os("GITBOOST_SCREENSHOTS").map(std::path::PathBuf::from);
     for (width, height) in [(1100, 760), (1024, 684), (920, 640)] {

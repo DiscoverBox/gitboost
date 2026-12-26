@@ -46,12 +46,12 @@ git clone https://github.com/owner/repository.git
 
 ## 系统架构
 
-GitBoost 使用 [Tauri 2](https://v2.tauri.app/) 开发。界面采用 React 19、TypeScript 和 Vite，线路检测、Git 配置和本地数据由 Rust 处理。
+GitBoost 使用 Rust 和 [Iced 0.14](https://iced.rs/) 构建原生桌面界面，通过 tiny-skia 软件渲染。界面直接调用 Rust 业务核心，不依赖 WebView 或前端构建工具。
 
 ```mermaid
 flowchart LR
-    User["用户"] --> UI["React + TypeScript 界面"]
-    UI <-->|"Tauri IPC"| Core["Rust / Tauri 核心"]
+    User["用户"] --> UI["Iced 桌面界面"]
+    UI <-->|"消息与异步任务"| Core["Rust 业务核心"]
 
     Core --> Route["路由与节点管理"]
     Route --> Catalog["系统节点目录<br/>用户自定义节点"]
@@ -116,111 +116,57 @@ Windows 安装包默认按未签名软件处理；只有下载的安装包通过
 
 ## 开发与版本发布
 
-### 环境准备
+### 构建和运行
 
-- Node.js 22
-- Rust stable 工具链
-- npm
-- 系统 Git（Windows 使用 Git for Windows）
-
-安装依赖并启动桌面开发环境：
+安装稳定版 Rust、Git 及所在平台的原生编译工具。在仓库根目录执行以下命令即可运行 GitBoost。Windows 需要 Visual Studio 的 C++ 桌面开发工具和 Windows SDK，macOS 需要 Xcode 命令行工具。
 
 ```bash
-npm ci
-npm run tauri dev
+cargo run --locked
+cargo build --locked --release
 ```
 
-### 对比 Iced 原型
-
-Tauri 仍是默认开发和发布入口。Iced 0.14 原型使用 tiny-skia 软件渲染，与 Tauri 共用 Rust 业务核心、MCP 服务和 Trace2 监听。运行原型需要 Rust stable 和 Git 2.32 或更高版本，不需要 Node.js 或 WebView。
-
-**并排对比时使用默认的独立配置。** 在仓库根目录运行以下命令。
-
-```bash
-cargo run --release --locked --manifest-path src-iced/Cargo.toml
-```
-
-原型将进程内的 `GIT_CONFIG_GLOBAL` 指向应用数据目录 `pro.gitboost.iced/global.gitconfig`。开启加速和恢复配置都只影响独立配置。可以在“设置”刷新线路并测速，在“路由清单”添加公开仓库，开启加速后到“环境诊断”查看地址解析结果。节点检测和下载会访问网络。
-
-在“设置 → 添加节点”中，每行粘贴一个 HTTPS 代理地址，或粘贴 GitBoost 导出的节点 JSON。部分地址被拒绝时，已通过校验的节点仍会保存，弹窗会列出重复数量和失败原因。Windows 和 macOS 还可以在系统文件对话框中选择导入文件和导出位置，在“环境诊断”中选择本地仓库目录。
-
-**需要验证终端里的 Git 时，先从托盘彻底退出 Tauri，再启动系统模式。**
-
-```bash
-cargo run --release --locked --manifest-path src-iced/Cargo.toml -- --system-git
-```
-
-系统模式和 Tauri 共用 `pro.gitboost.desktop` 数据目录，启动时会重新应用已有的加速设置。更改线路、清单和 MCP 开关也会影响下次运行的 Tauri。两个版本通过文件锁避免并发写入同一配置。旧版本没有这项保护，请勿同时启动。
-
-- 用 `git ls-remote --get-url https://github.com/OWNER/REPO.git` 检查清单内仓库的实际读取地址。该命令只解析地址，不访问远端。要验证 Trace2，可实际执行一次 `git ls-remote https://github.com/OWNER/REPO.git HEAD`，然后查看“使用日志”。只有使用对应配置的 Git 操作才会被监听。
-- **退出应用后，已注册的系统 Git 规则会保留。** 如需取消接管，在系统模式的“设置 → 数据与恢复”中选择“恢复 Git 配置”。这会移除 GitBoost 的包含项，保留仓库 remote 和其他 Git 设置。
-- MCP 默认关闭，在“设置”中开启。独立模式使用 `http://127.0.0.1:38477/mcp`，系统模式使用 Tauri 的 `http://127.0.0.1:38476/mcp`。
-- macOS 和 Windows 上关闭窗口后保留托盘和定时健康检查。左键打开窗口，右键可测速、切换加速或退出。开启“登录时启动”会用 `--background` 在托盘启动当前模式。Iced 启动项独立于 Tauri，请避免两者同时自启接管系统 Git。移动或删除原型程序前请先关闭其启动项。
-
-#### 原生安装与内存对照
-
-测试分支的 [原生对照工作流](.github/workflows/iced-native.yml) 在 Windows x64 和 Apple Silicon 上构建两套 release 程序。Iced 的 NSIS 安装包安装到当前用户的 Programs 目录。macOS 的 DMG 包含可拖入“应用程序”的 .app。两个安装包只用于测试，Windows 未签名，macOS 仅有临时签名，均不参与正式发版。
-
-工作流在临时桌面上从安装目录运行 Iced。内存测试关闭加速、定时健康检查和 MCP。先分别测冷启动、10 次开关和回托盘 60 秒，再从开始菜单或 LaunchServices 打开应用。最后让两个程序同时驻留 2 小时，开始时各开关 10 次，第 30、60、90 分钟各再开关 5 次，每分钟检查托盘。结束后再从托盘打开窗口，并验证卸载保留配置。
-
-两次内存测试之间，工作流用一次性 Iced 配置启用自动线路，通过真实 Git 交替直连和加速浅克隆 `octocat/Hello-World`、`rust-lang/regex`、`DiscoverBox/gitboost` 和 `git/git` 各 3 轮。只读取公开仓库，不检出代码，不推送。`trial.json` 记录耗时、失败、提交和文件树比对、强制终止后的重启及损坏配置恢复情况。中文输入测试通过系统拼音键入 `zhongwen`，空格选词，回车保存。只有节点名称落盘为“中文”才算通过，需单独查看 `ime.status`。托管机网络和输入法组件可能与日常设备不同。
-
-- `comparison.json` 和 `residency.json` 每个阶段记录 7 次采样及中位数。RSS 包含子进程及推定同批启动的 WebKit 服务，跨进程相加可能重复统计共享页。macOS 另记物理内存占用（footprint），Windows 另记进程私有提交量（private）。
-- macOS 发送实际鼠标事件，Windows 验证图标已注册并发送托盘鼠标回调。自启测试通过设置界面开关启动项，执行注册表中的命令或加载 LaunchAgent，检查无窗口启动、托盘唤起和取消注册。托管机没有跨重启保留的桌面会话，真实重启登录需要在同一台设备上另验。
+- 默认沿用正式版的 `pro.gitboost.desktop` 目录、系统 Git 配置和 MCP 端口 `38476`。升级前先从托盘退出旧版。启动时会重新应用已启用的配置，无需重新导入仓库清单。全新安装默认关闭加速和 MCP。
+- 关闭窗口后托盘仍可用。左键唤起窗口，右键可测速、切换加速或退出。登录启动项使用 `--background` 参数。要取消系统 Git 接管，请在“设置”中选择“恢复 Git 配置”。
+- 使用 `cargo run --locked -- --isolated` 测试独立配置。该模式沿用此前试用版的 `pro.gitboost.iced` 目录，使用独立的 `global.gitconfig` 和 MCP 端口 `38477`。独立配置不会自动导入系统 Git。若装过试用版，请先关闭它的登录启动项。
 
 ### 测试命令
 
-| 命令 | 用途 |
+| 命令 | 作用 |
 | --- | --- |
-| `npm test` | 前端单元测试 |
-| `npm run test:scripts` | 版本与发布脚本测试 |
-| `cargo test --manifest-path src-tauri/Cargo.toml` | Rust 单元测试 |
-| `cargo test --locked --manifest-path src-iced/Cargo.toml` | 共享核心、Iced 交互、节点导入导出与三种窗口尺寸的离屏渲染测试 |
-| `npm run test:ui` | Playwright 桌面界面测试 |
-| `npm run test:integration` | 使用真实系统节点和 `git ls-remote` 的核心链路集成测试，需要网络 |
-| `npm run test:all` | 前端、脚本、Rust 和界面测试；不包含需要网络的集成测试 |
-
-集成测试使用隔离的临时 Git 全局配置，不会修改开发机的 `~/.gitconfig`。
+| `cargo test --locked` | 业务核心、桌面交互、输入法、窗口布局和配置恢复 |
+| `cargo test --locked --bin GitBoost` | 只测桌面界面 |
+| `cargo test --locked --lib -- --ignored --nocapture --test-threads=1` | 使用真实系统节点和公开仓库的联网测试 |
+| `node --test scripts/*.test.mjs` | 版本、发布和镜像脚本测试，使用 Node.js 22 以上版本 |
 
 ### 构建安装包
 
-在 Apple Silicon Mac 上构建 `.app` 和 `.dmg`：
+安装 Python 3.11 或更高版本。在目标系统运行 `python3 scripts/desktop/package.py build`，Windows 可使用 `python`。脚本只生成安装包，不会在开发机安装或卸载应用。输出位于 `packages/`。
 
-```bash
-npm run build:macos
-```
+- Apple Silicon Mac 生成 DMG 和包含 `GitBoost.app` 的压缩包。DMG 内附安装助手。
+- Windows x64 还需安装 NSIS 3 和 WiX Toolset 3.14，生成当前用户的 NSIS 安装包和系统级 MSI 安装包。升级请沿用原安装格式。
 
-生成的 DMG 还会包含“无法打开时请双击”安装助手。用户把 GitBoost 拖入“应用程序”后，可以运行该助手移除应用的 macOS 隔离标记。
-
-在 64 位 Windows 10/11 上构建 NSIS 和 MSI 安装包：
-
-```powershell
-npm ci
-npm run build:windows
-```
+[Native builds](.github/workflows/native-builds.yml) 在临时 Windows 和 macOS 桌面实测安装、托盘、登录项注册和执行、文件选择器、十次开关窗口、卸载及配置保留。手动触发时可选 `live` 验证真实仓库读取、中文输入和异常恢复，或选 `soak` 进行两小时常驻测试。登录项测试不包含系统重启。macOS 的[拼音专项对照](.github/workflows/iced-ime.yml)还会与原生文本框比较。
 
 ### Release 二进制检查
 
 macOS 和 Windows 的 release profile 均设置 `strip = "symbols"`；Windows MSVC 的 release 可执行文件额外传入 `/DEBUG:NONE`，避免链接器继续生成 PDB 引用。自动构建会检查实际二进制：macOS 仅保留必要的 Mach-O header 符号，Windows 不得携带 COFF 符号表或 CodeView/PDB 引用。运行必需的动态导入和 Windows 链接器元数据仍会保留。去符号只能减少元数据暴露，不会混淆业务代码、隐藏内嵌密钥或阻止反编译。
 
-GitHub Actions 的 **Native builds** workflow 在 `main` 上相关代码变更时运行，也支持手动触发。通过测试、安装包构建及二进制检查后，可从 **Artifacts → GitBoost-macos-arm64 / GitBoost-windows-x64** 下载安装包和 `native-report.json`，保留 7 天。macOS 额外检查 app 严格签名与 DMG 完整性。正式发布仍生成 Draft Release，检查通过后再发布。
+工作流生成的安装包位于 `GitBoost-macos-arm64` 和 `GitBoost-windows-x64`，二进制检查报告、界面截图及桌面测试记录位于 `checks-*`，保留 7 天。发布工作流仅在两个平台都验证通过后创建发布草稿。
 
-BLA 注入脚本 `scripts/bla-native.mjs` 仅保留为手动实验工具，不再参与自动构建或正式发布；原因和实测范围见[三样本反编译对照](docs/protection-audit.md)。发布产物检查会拒绝包含 BLA section 的文件。macOS 使用 ad hoc 签名，不含 Apple Developer ID 签名或公证；Windows 未配置 Authenticode 签名。上述检查不覆盖完整 GUI 与代理功能。
-
-另有独立的[单函数 LLVM 混淆实验](docs/ollvm-audit.md)：使用免费开源 LLVM pass 变换一个真实业务函数，记录 Mac/Windows 对照结果、功能验证和复现步骤。它未接入普通构建或正式发布，不能视为已经获得强逆向保护。
+历史版本的[二进制保护对照](docs/protection-audit.md)和[LLVM 实验](docs/ollvm-audit.md)仅作存档，不参与当前构建或发布。
 
 ### 版本管理与发布
 
-`package.json` 是应用版本的唯一来源。设置开发版本：
+`Cargo.toml` 是应用版本的唯一来源。以下命令使用 Node.js 内置模块同步更新 `Cargo.lock`，无需安装前端依赖。
 
 ```bash
-npm run version:set -- 0.3.0-dev.0
+npm run version:set -- 0.3.4-dev.0
 ```
 
 正式发布前，确认当前分支是 `main`、工作区没有未提交修改，并已与 `origin/main` 同步：
 
 ```bash
-npm run release -- 0.3.0
+npm run release -- 0.3.4
 ```
 
 脚本会检查仓库状态、更新版本、创建发布提交和 annotated tag，再原子推送 `main` 与 tag。GitHub Actions 随后构建 macOS 和 Windows 安装包，并创建 Draft Release。检查安装包后，还需要在 GitHub 上手动发布。

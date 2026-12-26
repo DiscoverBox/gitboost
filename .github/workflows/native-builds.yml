@@ -1,20 +1,30 @@
 name: Native builds
-
 on:
+  workflow_call:
   workflow_dispatch:
+    inputs:
+      soak:
+        type: boolean
+        description: Check tray and memory for two hours
+        default: false
+      live:
+        type: boolean
+        description: Exercise public Git, Chinese input and crash recovery
+        default: false
   push:
-    branches: [main]
+    branches: [main, codex/iced-native-compare-461289c]
     paths:
       - ".github/workflows/native-builds.yml"
       - ".github/workflows/release.yml"
       - "scripts/verify-release-binary*"
-      - "scripts/tauri-with-macos-helper.mjs"
+      - "scripts/desktop/**"
       - "scripts/open-gitboost.command"
       - "src/**"
-      - "src-tauri/**"
-      - "package*.json"
-      - "vite.config.ts"
-      - "tsconfig*.json"
+      - "tests/**"
+      - "icons/**"
+      - "build.rs"
+      - "Cargo.*"
+      - "nodes.enc.json"
 
 permissions:
   contents: read
@@ -25,68 +35,96 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-15
+          - os: macos-15
             target: aarch64-apple-darwin
-            artifact: macos-arm64
-            build: build:macos
-            binary: bundle/macos/GitBoost.app/Contents/MacOS/GitBoost
-          - platform: windows-latest
+            platform: macos-arm64
+          - os: windows-latest
             target: x86_64-pc-windows-msvc
-            artifact: windows-x64
-            build: build:windows
-            binary: GitBoost.exe
-    runs-on: ${{ matrix.platform }}
-    timeout-minutes: 45
+            platform: windows-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ inputs.soak && 210 || 85 }}
     env:
-      APPLE_SIGNING_IDENTITY: "-"
-      TAURI_ENV_PLATFORM: ${{ matrix.platform == 'windows-latest' && 'windows' || 'macos' }}
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-
-      - name: Install project dependencies
-        run: npm ci
-
-      - name: Test scripts
-        run: npm run test:scripts
-
-      - name: Test frontend
-        run: npm test
-
-      - name: Run Rust tests
-        run: cargo test --locked --manifest-path src-tauri/Cargo.toml
-
-      - name: Build installers
-        run: npm run ${{ matrix.build }} -- --ci
-
-      - name: Verify release executable
-        run: node scripts/verify-release-binary.mjs "src-tauri/target/${{ matrix.target }}/release/${{ matrix.binary }}" > native-report.json
-
-      - name: Verify macOS app and DMG
-        if: runner.os == 'macOS'
-        run: |
-          codesign --verify --deep --strict "src-tauri/target/${{ matrix.target }}/release/bundle/macos/GitBoost.app"
-          hdiutil verify src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
-
-      - name: Upload verified build
-        uses: actions/upload-artifact@v4
+      - uses: actions/cache@v4
         with:
-          name: GitBoost-${{ matrix.artifact }}
-          if-no-files-found: error
-          include-hidden-files: true
-          retention-days: 7
           path: |
-            src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
-            src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*-setup.exe
-            src-tauri/target/${{ matrix.target }}/release/bundle/msi/*.msi
+            ~/.cargo/registry
+            target
+          key: gitboost-${{ matrix.platform }}-${{ hashFiles('Cargo.lock') }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install native desktop test tools
+        shell: bash
+        run: |
+          python -m pip install psutil==7.2.2 Pillow
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            python -m pip install --only-binary=:all: pyobjc-framework-Quartz
+          fi
+      - name: Ensure NSIS and WiX 3 are available
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress
+          }
+          if (!(Test-Path "$env:WIX\bin\candle.exe") -and !(Get-Command candle.exe -ErrorAction SilentlyContinue)) {
+            choco install wixtoolset --version=3.14.1 -y --no-progress
+            "WIX=${env:ProgramFiles(x86)}\WiX Toolset v3.14" >> $env:GITHUB_ENV
+          }
+      - name: Build and verify a native installation
+        run: python -u scripts/desktop/package.py install
+      - name: Check installed release binary
+        shell: bash
+        run: node scripts/verify-release-binary.mjs "$GITBOOST_EXECUTABLE" > native-report.json
+      - name: Test Rust core, UI interactions and layouts
+        env:
+          GITBOOST_SCREENSHOTS: ${{ github.workspace }}/iced-screens
+          GIT_CONFIG_GLOBAL: ${{ github.workspace }}/native/test.gitconfig
+          GIT_CONFIG_NOSYSTEM: '1'
+        run: |
+          cargo test --release --locked --target ${{ matrix.target }}
+          python -m unittest discover -s scripts/desktop
+      - name: Test tray, login registration and ten window cycles
+        run: python -u scripts/desktop/compare.py
+      - name: Check Start menu or LaunchServices and directory picker
+        run: python -u scripts/desktop/package.py check
+      - name: Exercise isolated public Git, Chinese input and recovery
+        if: inputs.live || github.ref == 'refs/heads/codex/iced-native-compare-461289c'
+        timeout-minutes: 45
+        run: python -u scripts/desktop/trial.py ${{ matrix.target }}
+      - name: Two-hour tray and memory check
+        if: inputs.soak
+        run: python -u scripts/desktop/compare.py --soak
+      - name: Check removal and profile preservation
+        if: always() && env.GITBOOST_EXECUTABLE != ''
+        run: python -u scripts/desktop/package.py uninstall
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: checks-${{ matrix.platform }}
+          path: |
+            install-check.json
             native-report.json
+            desktop.json
+            trial.json
+            residency.json
+            GitBoost*.png
+            iced-screens/*.png
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GitBoost-${{ matrix.platform }}
+          if-no-files-found: error
+          retention-days: 7
+          path: packages/*

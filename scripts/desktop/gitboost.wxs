@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <!-- Match previous x64 installers (UUID v5, DNS, GitBoost.exe.app.x64). -->
+  <Product Id="*" Name="GitBoost" Manufacturer="GitBoost" Language="1033"
+           Version="$(var.Version)" UpgradeCode="9C866EEB-07C5-5EE5-81FA-60D4F9A2D390">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine"/>
+    <MajorUpgrade DowngradeErrorMessage="A newer version of GitBoost is installed."/>
+    <MediaTemplate EmbedCab="yes"/>
+    <Icon Id="GitBoost.ico" SourceFile="icons\icon.ico"/>
+    <Property Id="ARPPRODUCTICON" Value="GitBoost.ico"/>
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramMenuFolder"/>
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="GitBoost">
+          <Component Id="DesktopApp" Guid="*" Win64="yes">
+            <File Id="GitBoostExe" Source="native\GitBoost.exe" KeyPath="yes">
+              <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="GitBoost"
+                        WorkingDirectory="INSTALLDIR" Advertise="yes" Icon="GitBoost.ico"/>
+            </File>
+            <File Id="License" Source="LICENSE"/>
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="Complete" Title="GitBoost" Level="1">
+      <ComponentRef Id="DesktopApp"/>
+    </Feature>
+  </Product>
+</Wix>

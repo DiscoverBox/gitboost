@@ -6,10 +6,10 @@ mod tests;
 #[cfg(any(windows, target_os = "macos"))]
 mod tray;
 mod ui;
-use gitboost_iced::desktop::{self, Desktop};
+use gitboost::desktop::{self, Desktop};
 use services::Services;
 
-use gitboost_iced::{core::AppCore, downloads, models::*};
+use gitboost::{core::AppCore, downloads, models::*};
 use iced::{
     futures::SinkExt, keyboard, widget::text_editor, window, Element, Font, Size, Subscription,
     Task, Theme,
@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-const ICON: &[u8] = include_bytes!("../../src-tauri/icons/128x128.png");
+const ICON: &[u8] = include_bytes!("../icons/128x128.png");
 #[cfg(target_os = "macos")]
 // Use a proportional Latin face. Advanced shaping selects the system CJK
 // fallback per script, including on macOS versions with hidden PingFang faces.
@@ -96,8 +96,12 @@ fn release_window_memory() {
     unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
 }
 
+fn system_profile(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
+    !args.into_iter().any(|arg| arg == "--isolated")
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let system_git = std::env::args_os().any(|arg| arg == "--system-git");
+    let system_git = system_profile(std::env::args_os().skip(1));
     let background = std::env::args_os().any(|arg| arg == "--background");
     let root = dirs::data_dir()
         .ok_or("无法定位应用数据目录")?
@@ -107,7 +111,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "pro.gitboost.iced"
         });
     let _profile_lock = desktop::lock_profile(&root)?;
-    // Only the explicitly selected system profile shares Git and the Tauri data directory.
+    // Only the optional isolated profile overrides the Git environment.
     if !system_git {
         std::env::set_var("GIT_CONFIG_GLOBAL", root.join("global.gitconfig"));
         std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
@@ -134,9 +138,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .title(|app: &App, _| {
         String::from(if app.services.system_git {
-            "GitBoost · Iced（系统 Git）"
+            "GitBoost"
         } else {
-            "GitBoost · Iced（独立配置）"
+            "GitBoost（独立配置）"
         })
     })
     .theme(|_: &App, _| Theme::Light)
@@ -476,6 +480,14 @@ impl App {
     }
 
     fn run(&mut self, job: Job) -> Task<Message> {
+        if matches!(job, Job::CheckPool)
+            && !self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.settings.health_check_minutes > 0)
+        {
+            return Task::none();
+        }
         #[cfg(any(windows, target_os = "macos"))]
         if self.picking && matches!(job, Job::CheckPool) {
             return Task::none();

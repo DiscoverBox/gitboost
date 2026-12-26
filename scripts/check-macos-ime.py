@@ -102,7 +102,7 @@ def run(tmp):
                 else:
                     nodes.write_text(json.dumps([dict(id='trial', name='Trial', enabled=False,
                         builtIn=False, rewriteBase='https://example.org/https://github.com/')]))
-                    args = [compare.executable(True)]
+                    args = [compare.executable(), '--isolated']
                 proc = psutil.Popen(args, env=trial.environment(profile))
                 pid = proc.pid
                 try:

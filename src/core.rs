@@ -2372,7 +2372,7 @@ mod tests {
 
     #[test]
     fn system_catalog_is_encrypted_and_authenticated() {
-        let bytes = include_bytes!("../../nodes.enc.json");
+        let bytes = include_bytes!("../nodes.enc.json");
         let urls = parse_system_catalog(bytes).unwrap();
         assert!(!urls.is_empty());
         assert_eq!(urls[0], FASTGIT_REWRITE_BASE);
@@ -2401,14 +2401,14 @@ mod tests {
         let output = fetch_system_catalog_from(&SYSTEM_NODE_CATALOG_URLS, |url| {
             requested.push(url.to_string());
             if url.contains("cdn.jsdmirror.com") {
-                Ok(include_bytes!("../../nodes.enc.json").to_vec())
+                Ok(include_bytes!("../nodes.enc.json").to_vec())
             } else {
                 Err("catalog unavailable".into())
             }
         })
         .unwrap();
 
-        assert_eq!(output, include_bytes!("../../nodes.enc.json"));
+        assert_eq!(output, include_bytes!("../nodes.enc.json"));
         assert_eq!(requested, SYSTEM_NODE_CATALOG_URLS);
     }
 

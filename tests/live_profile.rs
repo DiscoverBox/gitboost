@@ -1,5 +1,5 @@
 //! Seed a disposable desktop trial with production catalog, health and Git rules.
-use gitboost_iced::core::AppCore;
+use gitboost::core::AppCore;
 use std::{env, fs, path::PathBuf};
 
 #[test]

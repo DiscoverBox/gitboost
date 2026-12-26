@@ -194,7 +194,13 @@ def pinyin_keys(pid, screenshot):
         desired = 'com.apple.inputmethod.SCIM.ITABC'
         try:
             source(desired)
-            time.sleep(1.5)
+            # An existing NSTextInputContext can retain its original input source.
+            app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+            app.hide()
+            time.sleep(.7)
+            app.unhide()
+            app.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
+            time.sleep(2)
             current = source()
             if current != desired:
                 return dict(status='unavailable', source=current, diagnostics=diagnostics)

@@ -1,8 +1,17 @@
 [package]
-name = "gitboost-iced"
-version = "0.1.0"
+name = "gitboost"
+version = "0.3.3"
+description = "A local GitHub HTTPS read accelerator for macOS and Windows"
+license = "GPL-3.0-only"
 edition = "2021"
 publish = false
+
+[[bin]]
+name = "GitBoost"
+path = "src/main.rs"
+
+[profile.release]
+strip = "symbols"
 
 [dependencies]
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "tokio", "x11", "wayland", "image-without-codecs", "advanced-shaping"] }
@@ -14,7 +23,6 @@ rmcp = { version = "3.1.4", default-features = false, features = ["server", "mac
 socket2 = "0.6"
 tokio-util = "0.7"
 
-# Same modules and dependency requirements as the Tauri application.
 aes-gcm = "0.10"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
@@ -43,3 +51,6 @@ windows-sys = { version = "0.60", features = ["Win32_UI_HiDpi", "Win32_UI_Window
 
 [target.'cfg(target_os = "macos")'.dependencies]
 iced = { version = "0.14", default-features = false, features = ["advanced"] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"

@@ -408,7 +408,7 @@ impl App {
     fn sidebar(&self, on: bool) -> View<'_> {
         static LOGO: LazyLock<image::Handle> = LazyLock::new(|| image::Handle::from_bytes(ICON));
         static AUTHOR: LazyLock<image::Handle> = LazyLock::new(|| {
-            image::Handle::from_bytes(include_bytes!("../../public/discoverbox.webp").as_slice())
+            image::Handle::from_bytes(include_bytes!("../icons/discoverbox.webp").as_slice())
         });
         let logo = button(
             row![
@@ -489,9 +489,9 @@ impl App {
                 ),
                 label(
                     if self.services.system_git {
-                        "Iced · 系统 Git"
+                        "系统 Git 配置"
                     } else {
-                        "Iced · 独立配置"
+                        "独立 Git 配置"
                     },
                     10
                 )
@@ -697,9 +697,26 @@ impl App {
                     .girth(3),
             );
         }
-        page.push(container(row![bold("线路模式",12).width(Fill),
-            switch(on,("自动选择",Job::Acceleration(true)),("直连",Job::Acceleration(false)))].align_y(Center)).padding([12,0]))
-            .push(foot(if self.services.system_git { "正在使用系统 Git。退出后配置仍会生效，需要取消接管时请在设置中恢复 Git 配置。" }else{ "Iced 使用独立配置，不改变系统 Git 或 Tauri 版的路由。第三方节点可看到公开仓库路径和传输内容。" })).into()
+        page.push(
+            container(
+                row![
+                    bold("线路模式", 12).width(Fill),
+                    switch(
+                        on,
+                        ("自动选择", Job::Acceleration(true)),
+                        ("直连", Job::Acceleration(false))
+                    )
+                ]
+                .align_y(Center),
+            )
+            .padding([12, 0]),
+        )
+        .push(foot(if self.services.system_git {
+            "正在使用系统 Git。退出后配置仍会生效，需要取消接管时请在设置中恢复 Git 配置。"
+        } else {
+            "独立配置模式不改变系统 Git 的路由。第三方节点可看到公开仓库路径和传输内容。"
+        }))
+        .into()
     }
 
     fn routes(&self, s: &AppSnapshot) -> View<'_> {
@@ -1161,7 +1178,7 @@ impl App {
             ),
             setting(
                 "登录时启动",
-                "登录后在托盘启动当前 Iced 模式。请勿与 Tauri 同时自动启动系统模式。",
+                "登录后在托盘启动 GitBoost，保留当前配置模式。",
                 login
             ),
             setting(
@@ -1267,7 +1284,7 @@ impl App {
             if self.services.system_git {
                 "恢复将移除系统 Git 中的 GitBoost 包含项，不修改仓库 remote。"
             } else {
-                "恢复只清空原型自己的重写规则，不修改仓库 remote。"
+                "恢复只清空独立配置的重写规则，不修改仓库 remote。"
             },
             space(),
         ))
@@ -1280,9 +1297,9 @@ impl App {
             .spacing(8),
         )
         .push(foot(if self.services.system_git {
-            "GitBoost · Iced　　与 Tauri 共用系统配置"
+            "GitBoost　　系统 Git · 无账号 · 无遥测"
         } else {
-            "GitBoost · Iced　　独立数据目录 · 无账号 · 无遥测"
+            "GitBoost　　独立数据目录 · 无账号 · 无遥测"
         }))
         .into()
     }
@@ -1298,7 +1315,7 @@ impl App {
                 let body = column![
                     label("第三方加速节点可以看到被访问的仓库路径和传输内容。请只使用公开仓库，勿传输私有内容或敏感信息。", 14),
                     hint(scope),
-                    hint(if self.services.system_git {"开启后将向系统 Git 注册规则和 Trace2 监听，影响终端及其他 Git 客户端。"}else{"本次确认仅用于 Iced 原型，写入的配置不会作用于系统 Git。"})
+                    hint(if self.services.system_git {"开启后将向系统 Git 注册规则和 Trace2 监听，影响终端及其他 Git 客户端。"}else{"本次确认仅用于独立配置，写入的配置不会作用于系统 Git。"})
                 ].spacing(12);
                 (
                     "首次开启加速",

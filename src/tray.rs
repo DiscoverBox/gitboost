@@ -1,4 +1,4 @@
-use gitboost_iced::models::AppSnapshot;
+use gitboost::models::AppSnapshot;
 use iced::futures::{channel::mpsc, Stream};
 use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
@@ -53,16 +53,16 @@ impl Tray {
         } else {
             "独立配置"
         };
-        let title = format!("GitBoost · Iced（{profile}）");
+        let title = format!("GitBoost（{profile}）");
         let status = MenuItem::new(&title, false, None);
         let toggle = MenuItem::with_id("toggle", "开启加速", true, None);
         let menu = Menu::with_items(&[
             &status,
             &toggle,
             &MenuItem::with_id("test", "重新测速并切换", true, None),
-            &MenuItem::with_id("show", "打开 GitBoost · Iced", true, None),
+            &MenuItem::with_id("show", "打开 GitBoost", true, None),
             &PredefinedMenuItem::separator(),
-            &MenuItem::with_id("quit", "退出原型", true, None),
+            &MenuItem::with_id("quit", "退出 GitBoost", true, None),
         ])?;
         let image = image::load_from_memory(super::ICON)?.into_rgba8();
         let icon = Icon::from_rgba(image.to_vec(), image.width(), image.height())?;

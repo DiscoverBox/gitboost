@@ -1,4 +1,4 @@
-"""Compare unchanged release executables on fresh GitHub-hosted desktop runners."""
+"""Exercise the installed GitBoost desktop on a disposable native runner."""
 from pathlib import Path
 import json
 import os
@@ -7,14 +7,13 @@ from statistics import median
 import subprocess
 import sys
 import time
-import traceback
 
 import psutil
 
 WIN = sys.platform == 'win32'
 ROOT = Path(__file__).resolve().parents[2]
 NATIVE = ROOT / 'native'
-RESULT = ROOT / 'comparison.json'
+RESULT = ROOT / 'desktop.json'
 MIB = 1024 ** 2
 
 
@@ -27,34 +26,18 @@ def wait_for(check, name, timeout=8):
     raise RuntimeError('Timeout waiting for ' + name)
 
 
-def webkit():
-    if WIN:
-        return set()
-    # macOS may assign WebKit XPC services to launchd instead of the app.
-    return {p.pid for p in psutil.process_iter(['name'])
-            if (p.info.get('name') or '').startswith('com.apple.WebKit.')}
-
-
-def sample(proc, baseline):
-    descendants = {p.pid for p in proc.children(recursive=True)}
-    extras = webkit() - baseline - descendants
+def sample(proc):
     parts = {}
-    for pid in [proc.pid, *sorted(descendants | extras)]:
+    for p in [proc, *proc.children(recursive=True)]:
         try:
-            p = psutil.Process(pid)
-            # Only count the cohort of WebKit helpers started with this app.
-            if pid in extras and p.create_time() - proc.create_time() > 8:
-                continue
             mem = p.memory_info()
-            parts[pid] = dict(name=p.name(), rss=mem.rss,
-                              private=getattr(mem, 'private', None), xpc=pid in extras)
+            parts[p.pid] = dict(name=p.name(), rss=mem.rss, private=getattr(mem, 'private', None))
             if sys.platform == 'darwin':
-                parts[pid]['footprint'] = ui.footprint(pid)
+                parts[p.pid]['footprint'] = ui.footprint(p.pid)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
-            if pid == proc.pid:
+            if p.pid == proc.pid:
                 raise
     return dict(main=parts[proc.pid]['rss'],
-                tree=sum(d['rss'] for d in parts.values() if not d['xpc']),
                 total=sum(d['rss'] for d in parts.values()),
                 private=sum(d['private'] or 0 for d in parts.values()) if WIN else None,
                 footprint=(sum(d['footprint'] for d in parts.values())
@@ -62,22 +45,20 @@ def sample(proc, baseline):
                 processes=parts)
 
 
-def measure(proc, baseline, report, stage):
+def measure(proc, report, stage):
     samples = []
     for _ in range(7):
-        samples.append(sample(proc, baseline))
+        samples.append(sample(proc))
         time.sleep(.4)
     measures = {k: round(median(s[k] for s in samples) / MIB, 2)
-                for k in ('main', 'tree', 'total', 'private', 'footprint')
+                for k in ('main', 'total', 'private', 'footprint')
                 if all(s.get(k) is not None for s in samples)}
     print(stage, measures, flush=True)
     report['memory'][stage] = dict(medianMiB=measures, samples=samples)
 
 
-def executable(iced):
-    if iced and os.getenv('ICED_EXECUTABLE'):
-        return Path(os.environ['ICED_EXECUTABLE'])
-    return NATIVE / (('gitboost-iced' if iced else 'GitBoost') + ('.exe' if WIN else ''))
+def executable():
+    return Path(os.environ['GITBOOST_EXECUTABLE'])
 
 
 def check(proc, shown):
@@ -112,7 +93,7 @@ def toggle(pid, name, expected):
     screen(pid, name + ('-enable' if expected else '-disable'))
     width = ui.logical_width(pid)
     inset = 34 if width <= 1080 else 54
-    if name == 'GitBoostIced' and width <= 948:
+    if width <= 948:
         inset = 22
     ui.click(pid, -inset - 22, 279)
     time.sleep(1.5)
@@ -143,11 +124,11 @@ def login_check(proc, name, exe, result):
         stop(restarted)
 
 
-def compare(iced, report):
-    name = 'GitBoostIced' if iced else 'GitBoost'
-    exe = executable(iced)
+def check_desktop(report):
+    name = 'GitBoost'
+    exe = executable()
     data = Path(os.environ['APPDATA']) if WIN else Path.home() / 'Library/Application Support'
-    profile = data / ('pro.gitboost.iced' if iced else 'pro.gitboost.desktop')
+    profile = data / 'pro.gitboost.desktop'
     if profile.exists() or ui.startup(name) is not None:
         raise RuntimeError('Refusing to replace existing profile or startup entry')
     profile.mkdir(parents=True)
@@ -157,7 +138,6 @@ def compare(iced, report):
                     lastAppliedAt=None, consentAcknowledgedAt=None)
     settings_file = profile / 'settings.json'
     settings_file.write_text(json.dumps(settings), encoding='utf-8')
-    baseline = webkit()
     child = subprocess.Popen([str(exe), '--background'], cwd=NATIVE)
     proc = psutil.Process(child.pid)
     pid = proc.pid
@@ -169,7 +149,7 @@ def compare(iced, report):
         for k in ['healthCheckMinutes', 'mcpEnabled', 'accelerationEnabled']:
             assert actual[k] == settings[k], f'unexpected {k}'
         report['coldHidden'] = True
-        measure(proc, baseline, report, 'cold')
+        measure(proc, report, 'cold')
         report['desktop'] = ui.diagnosis(pid)
         wait_for(lambda: ui.tray(pid), 'tray icon')
         report['tray'] = True
@@ -178,7 +158,7 @@ def compare(iced, report):
             wait_for(lambda: check(proc, True), 'main window')
             time.sleep(2)
             if cycle in (1, 10):
-                measure(proc, baseline, report, f'open{cycle}')
+                measure(proc, report, f'open{cycle}')
                 screen(pid, name + ('-first' if cycle == 1 else '-last'))
             ui.close(pid)
             wait_for(lambda: check(proc, False), 'close to tray')
@@ -186,10 +166,10 @@ def compare(iced, report):
             assert ui.tray(pid), 'tray disappeared'
             report['cycles'] = cycle
             if cycle in (1, 5, 10):
-                measure(proc, baseline, report, f'closed{cycle}')
+                measure(proc, report, f'closed{cycle}')
         time.sleep(60)
         assert check(proc, False) and ui.tray(pid)
-        measure(proc, baseline, report, 'idle60')
+        measure(proc, report, 'idle60')
         ui.tray_click(pid, right=True)
         time.sleep(.7)
         report['menu'] = ui.menu(pid)
@@ -207,71 +187,58 @@ def compare(iced, report):
 
 
 def soak(result):
-    # Reuse only the isolated profiles created by this same job. Each half
-    # hour contains an idle period, followed by a burst of window activity.
     previous = json.loads(RESULT.read_bytes())
-    assert previous['revision'] == result['revision']
-    processes = {}
+    assert previous['revision'] == result['revision'] and previous['unregistered']
     path = ROOT / 'residency.json'
+    proc = psutil.Popen([str(executable()), '--background'], cwd=NATIVE)
+    result.update(pid=proc.pid, cycles=0, memory={})
 
-    def cycle(name, proc):
+    def cycle():
         ui.tray_click(proc.pid)
-        wait_for(lambda: check(proc, True), name + ' open')
+        wait_for(lambda: check(proc, True), 'open')
         time.sleep(2)
         ui.close(proc.pid)
-        wait_for(lambda: check(proc, False), name + ' close')
+        wait_for(lambda: check(proc, False), 'close')
         time.sleep(1)
         assert ui.tray(proc.pid)
-        result[name]['cycles'] += 1
+        result['cycles'] += 1
 
     try:
-        for name in ('Iced', 'Tauri'):
-            assert previous[name]['unregistered']
-            baseline = webkit()
-            proc = psutil.Popen([str(executable(name == 'Iced')), '--background'], cwd=NATIVE)
-            processes[name] = proc, baseline
-            result[name] = dict(memory={}, pid=proc.pid, cycles=0)
-            wait_for(lambda: ui.tray(proc.pid), name + ' tray', 20)
-            time.sleep(10)
-            assert check(proc, False)
-            for _ in range(10):
-                cycle(name, proc)
+        wait_for(lambda: ui.tray(proc.pid), 'tray', 20)
+        time.sleep(10)
+        assert check(proc, False)
+        for _ in range(10):
+            cycle()
         start = time.monotonic()
         for minute in range(121):
             time.sleep(max(0, start + minute * 60 - time.monotonic()))
-            for name, (proc, baseline) in processes.items():
-                assert check(proc, False) and ui.tray(proc.pid), name + ' lost its tray'
-                row = result[name]
-                row['trayChecks'] = minute + 1
-                if minute % 5 == 0 or minute % 30 == 1:
-                    stage = f'idle{minute}min'
-                    print(name, flush=True)
-                    measure(proc, baseline, row, stage)
-                    cpu = proc.cpu_times()
-                    row['memory'][stage].update(
-                        elapsedSeconds=round(time.monotonic() - start, 2),
-                        completedCycles=row['cycles'],
-                        cpuSeconds=round(cpu.user + cpu.system, 3),
-                        threads=proc.num_threads(),
-                        handles=proc.num_handles() if WIN else proc.num_fds())
+            assert check(proc, False) and ui.tray(proc.pid), 'lost tray'
+            result['trayChecks'] = minute + 1
+            if minute % 5 == 0 or minute % 30 == 1:
+                stage = f'idle{minute}min'
+                measure(proc, result, stage)
+                cpu = proc.cpu_times()
+                result['memory'][stage].update(
+                    elapsedSeconds=round(time.monotonic() - start, 2),
+                    completedCycles=result['cycles'],
+                    cpuSeconds=round(cpu.user + cpu.system, 3),
+                    threads=proc.num_threads(),
+                    handles=proc.num_handles() if WIN else proc.num_fds())
             if minute in (30, 60, 90):
-                for name, (proc, _) in processes.items():
-                    for _ in range(5):
-                        cycle(name, proc)
+                for _ in range(5):
+                    cycle()
             path.write_text(json.dumps(result, indent=2))
-        for name, (proc, _) in processes.items():
-            ui.tray_click(proc.pid)
-            wait_for(lambda: check(proc, True), name + ' reopen after idle')
-            time.sleep(2)
-            screen(proc.pid, 'GitBoost' + name + '-after-idle')
-            ui.close(proc.pid)
-            wait_for(lambda: check(proc, False), name + ' close after idle')
-            assert ui.tray(proc.pid)
-            result[name]['reopened'] = True
+        ui.tray_click(proc.pid)
+        wait_for(lambda: check(proc, True), 'reopen after idle')
+        time.sleep(2)
+        screen(proc.pid, 'GitBoost-after-idle')
+        ui.close(proc.pid)
+        wait_for(lambda: check(proc, False), 'close after idle')
+        assert ui.tray(proc.pid)
+        result['reopened'] = True
     finally:
         path.write_text(json.dumps(result, indent=2))
-        for proc, _ in processes.values():
-            stop(proc)
+        stop(proc)
 
 
 def run():
@@ -282,18 +249,11 @@ def run():
                   revision=(NATIVE / 'revision.txt').read_text().strip())
     if sys.argv[1:] == ['--soak']:
         return soak(result)
-    for name in ['Iced', 'Tauri']:
-        print(name, flush=True)
-        row = result[name] = dict(memory={}, cycles=0)
-        try:
-            compare(name == 'Iced', row)
-        except Exception as e:
-            row['error'] = repr(e)
-            traceback.print_exc()
+    result.update(memory={}, cycles=0)
+    try:
+        check_desktop(result)
+    finally:
         RESULT.write_text(json.dumps(result, indent=2), encoding='utf-8')
-        time.sleep(3)
-    if any('error' in result[name] for name in ('Iced', 'Tauri')):
-        raise SystemExit(1)
 
 
 if __name__ == '__main__':

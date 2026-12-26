@@ -1,7 +1,7 @@
 use crate::{core::AppCore, mcp::McpServer, models::AppSnapshot};
 use std::{fs::File, path::Path};
 
-// Both desktop shells use the same MCP and Trace2 workers.
+// MCP and Trace2 report changes to the desktop event loop.
 pub trait Desktop: Clone + Send + Sync + 'static {
     fn core(&self) -> &AppCore;
     fn server(&self) -> &McpServer;

@@ -1,7 +1,8 @@
-use super::Message;
-use gitboost_iced::{core::AppCore, desktop::Desktop, mcp::McpServer, models::AppSnapshot, usage};
+use super::{Job, Message};
+use gitboost::{core::AppCore, desktop::Desktop, mcp::McpServer, models::AppSnapshot, usage};
 use iced::futures::channel::mpsc::UnboundedSender;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Clone)]
 pub struct Services {
@@ -58,6 +59,16 @@ impl Services {
             self.core.configuration_refresh_failed(&e);
             self.error(e);
         }
+        // Existing login items may still point to the previous installation path.
+        #[cfg(any(windows, target_os = "macos"))]
+        if self.system_git && self.autostart().unwrap_or(false) {
+            if let Err(error) = self
+                .launcher()
+                .and_then(|item| item.enable().map_err(|e| e.to_string()))
+            {
+                self.error(format!("无法更新已有登录启动项：{error}"));
+            }
+        }
         let snapshot = self.core.snapshot()?;
         if snapshot.settings.mcp_enabled {
             if let Err(e) =
@@ -67,7 +78,50 @@ impl Services {
                 return Err(e);
             }
         }
+        if self.system_git {
+            self.start_catalog_monitor();
+            if snapshot.settings.health_check_minutes > 0 {
+                let host = self.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    let core = host.core.clone();
+                    if matches!(
+                        tokio::task::spawn_blocking(move || core.needs_background_node_discovery())
+                            .await,
+                        Ok(Ok(true))
+                    ) {
+                        let _ = host.events.unbounded_send(Message::Run(Job::CheckPool));
+                    }
+                });
+            }
+        }
         Ok(snapshot)
+    }
+
+    fn start_catalog_monitor(&self) {
+        let host = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let service = host.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let core = &service.core;
+                    match core.refresh_system_nodes() {
+                        Ok(true) => {
+                            if let Ok(snapshot) = core.snapshot() {
+                                service.snapshot_updated(snapshot);
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(error) => core.system_node_refresh_failed(&error),
+                    }
+                })
+                .await;
+                if result.is_err() || host.events.is_closed() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
+            }
+        });
     }
 
     pub fn toggle_mcp(&self, enabled: bool) -> Result<AppSnapshot, String> {
@@ -85,9 +139,9 @@ impl Services {
     #[cfg(any(test, windows, target_os = "macos"))]
     pub fn login_item(&self) -> (&'static str, &'static [&'static str]) {
         if self.system_git {
-            ("GitBoostIcedSystem", &["--background", "--system-git"])
+            ("GitBoost", &["--background"])
         } else {
-            ("GitBoostIced", &["--background"])
+            ("GitBoostIsolated", &["--background", "--isolated"])
         }
     }
 
@@ -138,7 +192,7 @@ impl Services {
         if actual != enabled {
             return Err("系统未应用登录启动项，请检查系统设置".into());
         }
-        // The Tauri login item is independent, even when both shells share a profile.
+        self.core.update_launch_at_login(actual)?;
         Ok(actual)
     }
 }

@@ -27,20 +27,11 @@ test("creates a release commit and pushes its annotated tag", async () => {
     git(temporaryRoot, "init", "-b", "main", projectRoot);
     git(projectRoot, "config", "user.name", "GitBoost Test");
     git(projectRoot, "config", "user.email", "gitboost@example.test");
-    await writeFile(
-      path.join(projectRoot, "package.json"),
-      `${JSON.stringify({ name: "gitboost", version: "0.2.0-dev.1" }, null, 2)}\n`,
-    );
-    await writeFile(
-      path.join(projectRoot, "package-lock.json"),
-      `${JSON.stringify({
-        name: "gitboost",
-        version: "0.2.0-dev.1",
-        lockfileVersion: 3,
-        packages: { "": { name: "gitboost", version: "0.2.0-dev.1" } },
-      }, null, 2)}\n`,
-    );
-    git(projectRoot, "add", "package.json", "package-lock.json");
+    const entry = 'name = "gitboost"\nversion = "0.2.0-dev.1"\n';
+    await writeFile(path.join(projectRoot, "Cargo.toml"), "[package]\n" + entry);
+    await writeFile(path.join(projectRoot, "Cargo.lock"), "[[package]]\n" + entry);
+
+    git(projectRoot, "add", "Cargo.toml", "Cargo.lock");
     git(projectRoot, "commit", "-m", "chore: start development");
     git(projectRoot, "tag", "-a", "v0.1.0", "-m", "GitBoost v0.1.0");
     git(projectRoot, "remote", "add", "origin", remoteRoot);
@@ -52,10 +43,9 @@ test("creates a release commit and pushes its annotated tag", async () => {
       "v0.2.0",
     );
 
-    const packageJson = JSON.parse(
-      await readFile(path.join(projectRoot, "package.json"), "utf8"),
-    );
-    assert.equal(packageJson.version, "0.2.0");
+    for (const filename of ["Cargo.toml", "Cargo.lock"]) {
+      assert.match(await readFile(path.join(projectRoot, filename), "utf8"), /version = "0\.2\.0"/);
+    }
     assert.equal(git(projectRoot, "log", "-1", "--format=%s"), "chore: release v0.2.0");
     assert.equal(git(projectRoot, "tag", "--list", "v0.2.0"), "v0.2.0");
     assert.equal(

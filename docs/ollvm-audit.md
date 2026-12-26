@@ -1,5 +1,7 @@
 # 单函数 LLVM 混淆实验（2026-10-30）
 
+> 本文记录历史版本的实验。文中的构建路径和命令仅适用于当时的提交，当前桌面版请参阅 [README](../README.md)。
+
 这次实际变换了 `gitboost_lib::importer::normalize_repository_url` 的控制流，Mac 与 Windows 的目标函数都变复杂了。不过 Ghidra 仍能找到并反编译它，不能据此声称已经获得强保护或显著延长逆向时间。实验使用免费开源代码，没有采购 VMProtect，也没有接入正式发布。
 
 ## 变更与范围
@@ -47,7 +49,7 @@ npm ci
 node scripts/ollvm-native.mjs /private/tmp/gitboost-ollvm-reproduce
 ```
 
-[构建脚本](../scripts/ollvm-native.mjs) 固定上游提交，编译插件，分别构建并运行完整优化测试，检查二进制和 `.app`，输出 `build-report.json`。需要现有 Homebrew Rust/LLVM、Xcode Command Line Tools 与网络，不会安装或替换系统工具链。插件和 `RUSTC_BOOTSTRAP` 只用于实验命令。
+[构建脚本](https://github.com/DiscoverBox/gitboost/blob/9589e6d85049576161289842505da19414564c19/scripts/ollvm-native.mjs) 固定上游提交，编译插件，分别构建并运行完整优化测试，检查二进制和 `.app`，输出 `build-report.json`。需要现有 Homebrew Rust/LLVM、Xcode Command Line Tools 与网络，不会安装或替换系统工具链。插件和 `RUSTC_BOOTSTRAP` 只用于实验命令。
 
 ## 复现 Windows 交叉构建
 

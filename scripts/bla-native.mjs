@@ -3,10 +3,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, mkdirSync, openSync, closeSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { addHelperToDmg } from "./tauri-with-macos-helper.mjs";
 
 const blaCommit = "b2d643600774d62e562081129e55b13b0d9e8a80";
 const marker = Buffer.from("\0[BLA-NATIVE-SHIELD-V1]\0");
@@ -60,16 +59,6 @@ export function linkerArguments(platform, directory) {
   assert.equal(platform, "win32", "不支持的平台");
   return ["-C", `link-arg=${path.join(directory, "payload.obj")}`,
     "-C", "link-arg=/INCLUDE:GITBOOST_BLA_PAYLOAD", "-C", "link-arg=/SECTION:.bla,R"];
-}
-
-export function installerExecutableBytes(original, bundleType) {
-  assert.ok(bundleType === "nsis" || bundleType === "msi", "不支持的 Windows 安装包类型");
-  const marker = Buffer.from("__TAURI_BUNDLE_TYPE_VAR_UNK");
-  const offset = original.indexOf(marker);
-  assert.ok(offset >= 0, "缺少 Tauri 安装包类型标记");
-  const expected = Buffer.from(original);
-  Buffer.from(`__TAURI_BUNDLE_TYPE_VAR_${bundleType === "nsis" ? "NSS" : "MSI"}`).copy(expected, offset);
-  return expected;
 }
 
 export function inspectPeBlaSection(bytes, payload) {
@@ -217,79 +206,6 @@ export function verifyExperiment(payloadPath, app, testBuildLog, reportPath) {
   return report;
 }
 
-export async function buildWithBla(args) {
-  const windows = process.platform === "win32";
-  const target = windows ? "x86_64-pc-windows-msvc" : "aarch64-apple-darwin";
-  assert.deepEqual(args, ["--target", target], "BLA 构建需要当前平台对应的 --target");
-  const projectRoot = fileURLToPath(new URL("../", import.meta.url));
-  const directory = path.resolve(process.env.BLA_WORK_DIR ?? path.join(projectRoot, ".bla-experiment"));
-  await preparePayload(path.join(projectRoot, ".bla-tool"), directory);
-  const manifest = path.join(projectRoot, "src-tauri", "Cargo.toml");
-  const common = ["--locked", "--target", target, "--features", "tauri/custom-protocol", "--manifest-path", manifest];
-  const link = linkerArguments(process.platform, directory);
-  execFileSync("cargo", ["rustc", "--release", "--bin", "GitBoost", ...common, "--", ...link],
-    { cwd: projectRoot, stdio: "inherit" });
-  const logPath = path.join(directory, "test-build.jsonl");
-  const log = openSync(logPath, "w");
-  try {
-    execFileSync("cargo", ["rustc", "--profile", "bench", "--lib", ...common, "--message-format=json", "--", ...link],
-      { cwd: projectRoot, stdio: ["ignore", log, "inherit"] });
-  } finally {
-    closeSync(log);
-  }
-  const cli = path.join(projectRoot, "node_modules", "@tauri-apps", "cli", "tauri.js");
-  const release = path.join(projectRoot, "src-tauri", "target", target, "release");
-  // Tauri patches this one marker separately for each installer format.
-  const unpatchedWindowsExecutable = windows ? readFileSync(path.join(release, "GitBoost.exe")) : null;
-  execFileSync(process.execPath, [cli, "bundle", "--target", target, "--features", "tauri/custom-protocol",
-    "--bundles", ...(windows ? ["nsis", "msi"] : ["app", "dmg"]), "--ci"],
-  { cwd: projectRoot, stdio: "inherit" });
-  if (!windows) await addHelperToDmg({ projectRoot, buildArgs: ["--target", target] });
-  const app = windows ? path.join(release, "GitBoost.exe") : path.join(release, "bundle", "macos", "GitBoost.app");
-  const reportPath = path.join(directory, "report.json");
-  const report = verifyExperiment(path.join(directory, "payload.bin"), app, logPath, reportPath);
-  if (windows) {
-    copyFileSync(app, path.join(directory, "GitBoost-bla-x64.exe"));
-    report.installers = [];
-    for (const [folder, extension] of [["nsis", ".exe"], ["msi", ".msi"]]) {
-      const installerDirectory = path.join(release, "bundle", folder);
-      const files = readdirSync(installerDirectory).filter((name) => name.endsWith(extension));
-      assert.equal(files.length, 1, `预期一个 ${folder} 安装包`);
-      const installer = path.join(installerDirectory, files[0]);
-      const expectedExecutable = installerExecutableBytes(unpatchedWindowsExecutable, folder);
-      const expectedSha256 = sha256(expectedExecutable);
-      const extracted = path.join(directory, `extracted-${folder}`);
-      execFileSync("7z", ["x", "-y", installer, `-o${extracted}`], { stdio: ["ignore", "pipe", "inherit"] });
-      for (const entry of readdirSync(extracted, { recursive: true, withFileTypes: true })) {
-        if (entry.isFile() && entry.name.toLowerCase().endsWith(".cab")) {
-          execFileSync("7z", ["x", "-y", path.join(entry.parentPath, entry.name), `-o${extracted}`],
-            { stdio: ["ignore", "pipe", "inherit"] });
-        }
-      }
-      const embedded = readdirSync(extracted, { recursive: true, withFileTypes: true }).find((entry) => {
-        if (!entry.isFile()) return false;
-        const file = path.join(entry.parentPath, entry.name);
-        return statSync(file).size === expectedExecutable.length && sha256(readFileSync(file)) === expectedSha256;
-      });
-      assert.ok(embedded, `${folder} 安装包未包含已验证的 BLA 二进制`);
-      verifyBlaBinary(path.join(embedded.parentPath, embedded.name), readFileSync(path.join(directory, "payload.bin")));
-      copyFileSync(installer, path.join(directory, files[0]));
-      report.installers.push({ name: files[0], sha256: sha256(readFileSync(installer)),
-        embeddedExecutableSha256: expectedSha256, embeddedExecutableVerified: true });
-    }
-  } else {
-    execFileSync("ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", app,
-      path.join(directory, "GitBoost-bla-arm64.app.zip")]);
-    const dmgDirectory = path.join(release, "bundle", "dmg");
-    const files = readdirSync(dmgDirectory).filter((name) => name.endsWith(".dmg"));
-    assert.equal(files.length, 1, "预期一个 DMG 安装包");
-    const dmg = path.join(dmgDirectory, files[0]);
-    execFileSync("hdiutil", ["verify", dmg], { stdio: "inherit" });
-    copyFileSync(dmg, path.join(directory, files[0]));
-  }
-  writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`);
-}
-
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [command, ...args] = process.argv.slice(2);
   try {
@@ -297,10 +213,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       console.log(JSON.stringify(await preparePayload(...args), null, 2));
     } else if (command === "verify" && args.length === 4) {
       verifyExperiment(...args);
-    } else if (command === "build") {
-      await buildWithBla(args);
     } else {
-      throw new Error("用法: bla-native.mjs build --target <target> | prepare <BLA目录> <输出目录> | verify <payload.bin> <app或exe> <测试构建JSONL> <report.json>");
+      throw new Error("用法: bla-native.mjs prepare <BLA目录> <输出目录> | verify <payload.bin> <app或exe> <测试构建JSONL> <report.json>");
     }
   } catch (error) {
     console.error(error.message);

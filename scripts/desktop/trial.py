@@ -29,7 +29,7 @@ def environment(profile):
 
 def prepare(profile, target):
     command = ['cargo', 'test', '--release', '--locked', '--manifest-path',
-               str(ROOT / 'src-iced/Cargo.toml'), '--test', 'live_profile']
+               str(ROOT / 'Cargo.toml'), '--test', 'live_profile']
     if target:
         command.extend(['--target', target])
     return subprocess.run(command + ['--', '--ignored', '--nocapture'], cwd=ROOT,
@@ -113,7 +113,7 @@ def benchmark(profile, output, repeats=3):
 
 
 def launch(profile):
-    proc = psutil.Popen([str(compare.executable(True)), '--background'],
+    proc = psutil.Popen([str(compare.executable()), '--isolated', '--background'],
                         env=environment(profile), cwd=profile)
     try:
         compare.wait_for(lambda: compare.ui.tray(proc.pid), 'fresh tray', 25)
@@ -136,7 +136,7 @@ def pinyin(pid, nodes):
 
     def capture(stage):
         time.sleep(1)
-        compare.screen(pid, 'GitBoostIced-' + stage)
+        compare.screen(pid, 'GitBoost-' + stage)
 
     capture('edit')
     ime = ui.pinyin_keys(pid, capture)
@@ -166,7 +166,7 @@ def exercise(profile, result):
         benchmark(profile, result)
         # A competing process must fail before changing the existing profile.
         before = preferences(settings)
-        duplicate = subprocess.run([str(compare.executable(True)), '--background'],
+        duplicate = subprocess.run([str(compare.executable()), '--isolated', '--background'],
                                    env=environment(profile), cwd=profile, timeout=12, capture_output=True)
         assert duplicate.returncode and compare.check(proc, False) and preferences(settings) == before
         result['excludedDuplicate'] = True
@@ -231,7 +231,7 @@ def exercise(profile, result):
         ui.tray_click(proc.pid)
         compare.wait_for(lambda: compare.check(proc, True), 'safe startup')
         time.sleep(2)
-        compare.screen(proc.pid, 'GitBoostIced-recovered')
+        compare.screen(proc.pid, 'GitBoost-recovered')
         result['safeRecovery'] = True
     finally:
         compare.stop(proc)
@@ -241,13 +241,13 @@ def run(target):
     if os.getenv('RUNNER_ENVIRONMENT') != 'github-hosted' or os.getenv('GITHUB_ACTIONS') != 'true':
         raise RuntimeError('Disposable desktop only')
     previous = json.loads(compare.RESULT.read_bytes())
-    assert previous['revision'] == os.environ['GITHUB_SHA'] and previous['Iced']['unregistered']
+    assert previous['revision'] == os.environ['GITHUB_SHA'] and previous['unregistered']
     data = Path(os.environ['APPDATA']) if WIN else Path.home() / 'Library/Application Support'
     profile = data / 'pro.gitboost.iced'
     result = dict(platform=platform.platform(), revision=previous['revision'])
     with tempfile.TemporaryDirectory(dir=data) as tmp:
-        saved = Path(tmp) / 'empty'
-        profile.rename(saved)
+        if profile.exists():
+            raise RuntimeError('Refusing to replace an existing isolated profile')
         try:
             result['prepared'] = prepare(profile, target)
             if not profile.is_dir():
@@ -262,7 +262,6 @@ def run(target):
             OUT.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding='utf-8')
             if profile.exists():
                 profile.rename(Path(tmp) / 'trial')
-            saved.rename(profile)
 
 
 if __name__ == '__main__':

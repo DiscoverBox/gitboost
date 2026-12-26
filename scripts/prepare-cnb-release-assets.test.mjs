@@ -14,8 +14,8 @@ async function makeProject(version = "0.2.5") {
   const projectRoot = await mkdtemp(path.join(os.tmpdir(), "gitboost-cnb-assets-test-"));
   await mkdir(path.join(projectRoot, "scripts"), { recursive: true });
   await writeFile(
-    path.join(projectRoot, "package.json"),
-    `${JSON.stringify({ version }, null, 2)}\n`,
+    path.join(projectRoot, "Cargo.toml"),
+    `[package]\nname = "gitboost"\nversion = "${version}"\n`,
   );
   return projectRoot;
 }
@@ -63,7 +63,7 @@ test("prepares versioned assets, stable aliases, and checksums", async (t) => {
   }
 });
 
-test("rejects a release tag that does not match package.json", async (t) => {
+test("rejects a release tag that does not match Cargo.toml", async (t) => {
   const projectRoot = await makeProject();
   t.after(() => rm(projectRoot, { recursive: true, force: true }));
 
