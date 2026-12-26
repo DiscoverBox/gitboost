@@ -21,6 +21,32 @@ const FONT: Font = Font::with_name("Microsoft YaHei UI");
 #[cfg(not(any(windows, target_os = "macos")))]
 const FONT: Font = Font::with_name("Noto Sans CJK SC");
 
+#[cfg(target_os = "macos")]
+fn release_window_memory() {
+    use iced::advanced::graphics::text::{cosmic_text, font_system};
+
+    // Iced drops the last window's compositor, but its process-wide text
+    // system still holds shaped fonts and shared mappings of font collections.
+    // Keep the face IDs, locale and embedded fonts across the next open.
+    if let Ok(mut fonts) = font_system().write() {
+        let system = fonts.raw();
+        let mut db = system.db().clone();
+        for face in system.db().faces() {
+            if matches!(face.source, cosmic_text::fontdb::Source::SharedFile(..)) {
+                db.make_face_data_unshared(face.id);
+            }
+        }
+        *system = cosmic_text::FontSystem::new_with_locale_and_db(system.locale().into(), db);
+    }
+
+    unsafe extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+    }
+    // SAFETY: libSystem documents NULL and 0 as a request to release unused
+    // pages across all malloc zones, with no byte limit.
+    unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let system_git = std::env::args_os().any(|arg| arg == "--system-git");
     let background = std::env::args_os().any(|arg| arg == "--background");
@@ -244,6 +270,8 @@ enum Message {
     Exit,
     Opened,
     Closed(window::Id),
+    #[cfg(target_os = "macos")]
+    ReleaseWindowMemory,
     #[cfg(any(windows, target_os = "macos"))]
     Tray(tray::Event),
     Go(Page),
@@ -591,11 +619,23 @@ impl App {
                 self.window = None;
                 #[cfg(any(windows, target_os = "macos"))]
                 if self.tray.is_some() {
+                    #[cfg(target_os = "macos")]
+                    return Task::perform(
+                        async { tokio::time::sleep(Duration::from_millis(650)).await },
+                        |_| Message::ReleaseWindowMemory,
+                    );
+                    #[cfg(windows)]
                     return Task::none();
                 }
                 return self.quit();
             }
             Message::Closed(_) => {}
+            #[cfg(target_os = "macos")]
+            Message::ReleaseWindowMemory => {
+                if self.window.is_none() {
+                    release_window_memory();
+                }
+            }
             #[cfg(any(windows, target_os = "macos"))]
             Message::Tray(event) => match event {
                 tray::Event::Show => return self.show(),

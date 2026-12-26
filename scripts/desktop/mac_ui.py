@@ -1,4 +1,5 @@
 """Use the real status item and NSWindow in the GUI login session."""
+import ctypes
 import os
 from pathlib import Path
 import plistlib
@@ -7,6 +8,22 @@ import time
 
 import AppKit
 import Quartz as q
+
+
+class RusageInfoV0(ctypes.Structure):
+    # From <sys/resource.h>. ri_resident_size and ri_phys_footprint differ.
+    _fields_ = [('uuid', ctypes.c_uint8 * 16)] + [
+        (field, ctypes.c_uint64) for field in (
+            'user_time', 'system_time', 'pkg_idle_wkups', 'interrupt_wkups',
+            'pageins', 'wired_size', 'resident_size', 'phys_footprint',
+            'proc_start_abstime', 'proc_exit_abstime')]
+
+
+def footprint(pid):
+    info = RusageInfoV0()
+    if ctypes.CDLL(None).proc_pid_rusage(pid, 0, ctypes.byref(info)) == 0:
+        return info.phys_footprint
+    return None
 
 
 def windows(pid):

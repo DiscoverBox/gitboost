@@ -27,9 +27,13 @@ class Measurements(unittest.TestCase):
             def memory_info(self):
                 return type('Memory', (), dict(rss=self.pid * compare.MIB))
 
-        with patch.object(compare, 'webkit', return_value={2, 3, 4}), \
+        with patch.object(compare.sys, 'platform', 'darwin'), \
+             patch.object(compare, 'ui', create=True) as ui, \
+             patch.object(compare, 'webkit', return_value={2, 3, 4}), \
              patch.object(compare.psutil, 'Process', Process):
+            ui.footprint.return_value = compare.MIB
             value = compare.sample(Process(1), {4})
+        self.assertEqual(value['footprint'], 3 * compare.MIB)
         self.assertEqual(value['main'], compare.MIB)
         self.assertEqual(value['tree'], 3 * compare.MIB)
         self.assertEqual(value['total'], 6 * compare.MIB)

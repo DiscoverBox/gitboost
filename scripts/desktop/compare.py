@@ -48,6 +48,8 @@ def sample(proc, baseline):
             mem = p.memory_info()
             parts[pid] = dict(name=p.name(), rss=mem.rss,
                               private=getattr(mem, 'private', None), xpc=pid in extras)
+            if sys.platform == 'darwin':
+                parts[pid]['footprint'] = ui.footprint(pid)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             if pid == proc.pid:
                 raise
@@ -55,6 +57,8 @@ def sample(proc, baseline):
                 tree=sum(d['rss'] for d in parts.values() if not d['xpc']),
                 total=sum(d['rss'] for d in parts.values()),
                 private=sum(d['private'] or 0 for d in parts.values()) if WIN else None,
+                footprint=(sum(d['footprint'] for d in parts.values())
+                           if all(d.get('footprint') for d in parts.values()) else None),
                 processes=parts)
 
 
@@ -64,7 +68,8 @@ def measure(proc, baseline, report, stage):
         samples.append(sample(proc, baseline))
         time.sleep(.4)
     measures = {k: round(median(s[k] for s in samples) / MIB, 2)
-                for k in ('main', 'tree', 'total', 'private') if samples[0][k] is not None}
+                for k in ('main', 'tree', 'total', 'private', 'footprint')
+                if all(s.get(k) is not None for s in samples)}
     print(stage, measures, flush=True)
     report['memory'][stage] = dict(medianMiB=measures, samples=samples)
 
@@ -166,8 +171,8 @@ def compare(iced, report):
             time.sleep(2)
             if cycle in (1, 10):
                 measure(proc, baseline, report, f'open{cycle}')
-            if cycle == 1:
-                screen(pid, name + '-first')
+            if cycle in (1, 10):
+                screen(pid, name + ('-first' if cycle == 1 else '-last'))
             ui.close(pid)
             wait_for(lambda: check(proc, False), 'close to tray')
             time.sleep(1)
