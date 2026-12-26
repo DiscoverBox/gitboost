@@ -66,6 +66,19 @@ def menu(pid):
     return any(name == '#32768' and shown for _, name, shown, *_ in windows(pid))
 
 
+def picker(pid):
+    return any(name == '#32770' and shown for _, name, shown, *_ in windows(pid))
+
+
+def client_fits(pid):
+    handle = visible(pid)[0]
+    rect, origin = w.RECT(), w.POINT()
+    if not ui.GetClientRect(handle, c.byref(rect)) or not ui.ClientToScreen(handle, c.byref(origin)):
+        raise c.WinError()
+    return (0 <= origin.x <= ui.GetSystemMetrics(0) - rect.right
+            and 0 <= origin.y <= ui.GetSystemMetrics(1) - rect.bottom)
+
+
 def escape():
     ui.keybd_event(0x1b, 0, 0, 0)
     ui.keybd_event(0x1b, 0, 2, 0)

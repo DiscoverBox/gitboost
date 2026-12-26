@@ -58,6 +58,19 @@ def menu(pid):
     return any(layer > 0 and b['Width'] > 100 and b['Height'] > 75 for layer, b in windows(pid))
 
 
+def picker(pid):
+    # AppKit can host the sheet in a separate Open and Save Panel process.
+    info = q.CGWindowListCopyWindowInfo(q.kCGWindowListOptionOnScreenOnly, q.kCGNullWindowID)
+    for w in info:
+        bounds = w['kCGWindowBounds']
+        if bounds['Width'] < 320 or bounds['Height'] < 180 or not w.get('kCGWindowAlpha', 1):
+            continue
+        if (w['kCGWindowOwnerPID'] == pid and (w['kCGWindowLayer'] > 0 or bounds['Width'] < 900)
+                or 'openandsavepanel' in w.get('kCGWindowOwnerName', '').replace(' ', '').lower()):
+            return True
+    return False
+
+
 def escape():
     for down in [True, False]:
         q.CGEventPost(q.kCGHIDEventTap, q.CGEventCreateKeyboardEvent(None, 53, down))

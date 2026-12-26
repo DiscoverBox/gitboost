@@ -18,6 +18,102 @@ fn setup() -> (tempfile::TempDir, App) {
 }
 
 #[test]
+fn desktop_window_leaves_room_for_the_title_bar_and_taskbar() {
+    assert_eq!(fit_window(Size::new(1920., 1040.)), DEFAULT_SIZE);
+    assert_eq!(fit_window(Size::new(1024., 728.)), Size::new(992., 664.));
+    assert_eq!(fit_window(Size::new(900., 650.)), Size::new(868., 586.));
+}
+
+#[tokio::test]
+async fn multiline_import_keeps_feedback_and_round_trips_a_json_file() {
+    use iced::futures::StreamExt;
+    use text_editor::{Action, Edit};
+    let (dir, mut app) = setup();
+    let _ = app.update(Message::AddNodes);
+    let paste = "https://one.example\r\nhttps://two.example\r\nhttps://one.example/\r\nhttp://invalid.example";
+    let _ = app.update(Message::EditImport(Action::Edit(Edit::Paste(Arc::new(
+        paste.into(),
+    )))));
+    let mut stream = iced_runtime::task::into_stream(app.update(Message::SubmitImport)).unwrap();
+    while let Some(event) = stream.next().await {
+        if let iced_runtime::Action::Output(msg) = event {
+            let _ = app.update(msg);
+        }
+    }
+    let Some(Dialog::Import {
+        editor,
+        feedback: Some(result),
+    }) = &app.dialog
+    else {
+        panic!("partial import should leave the editor open");
+    };
+    assert_eq!(editor.line_count(), 4);
+    assert_eq!(
+        (result.imported, result.duplicates, result.rejected.len()),
+        (2, 1, 1)
+    );
+    assert_eq!(
+        app.snapshot
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .filter(|n| !n.node.built_in)
+            .count(),
+        2
+    );
+    let _ = app.update(Message::EditImport(Action::Edit(Edit::Enter)));
+    assert!(matches!(
+        app.dialog,
+        Some(Dialog::Import { feedback: None, .. })
+    ));
+    let _ = app.update(Message::Cancel);
+    assert!(app.dialog.is_none());
+
+    let path = dir.path().join("测试 节点.json");
+    Job::Export(Some(path.clone()))
+        .execute(&app.services, |_, _| {})
+        .unwrap();
+    let (_other_dir, other) = setup();
+    let import = Job::ImportFile(path);
+    for expected in [(2, 0), (0, 2)] {
+        let ResultData::Imported(result) = import.execute(&other.services, |_, _| {}).unwrap()
+        else {
+            panic!("missing import details");
+        };
+        assert_eq!((result.imported, result.duplicates), expected);
+        assert!(result.rejected.is_empty());
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn native_picker_cancel_and_stale_results_do_not_mutate_state() {
+    let (_dir, mut app) = setup();
+    let id = window::Id::unique();
+    app.window = Some(id);
+    app.path = "original".into();
+    for picker in [Picker::Repository, Picker::Import, Picker::Export] {
+        let _ = app.update(Message::Pick(picker));
+        assert!(app.picking);
+        let _ = app.update(Message::Picked(id, picker, None));
+        assert!(!app.picking && app.busy.is_none());
+    }
+    let _ = app.update(Message::Picked(
+        window::Id::unique(),
+        Picker::Repository,
+        Some("old".into()),
+    ));
+    assert_eq!(app.path, "original");
+    let _ = app.update(Message::Picked(
+        id,
+        Picker::Repository,
+        Some("新 仓库".into()),
+    ));
+    assert_eq!(app.path, "新 仓库");
+}
+
+#[test]
 fn login_items_preserve_the_selected_profile_and_use_separate_mcp_ports() {
     let (_dir, app) = setup();
     let isolated = &app.services;
@@ -230,16 +326,26 @@ fn render_pages_and_switch_from_sidebar() {
     let (_dir, mut app) = setup();
     let mut renderer = Renderer::new(FONT, Pixels(16.));
     let export = std::env::var_os("GITBOOST_SCREENSHOTS").map(std::path::PathBuf::from);
-    for (width, height) in [(1100, 760), (920, 640)] {
-        for page in [
-            Page::Overview,
-            Page::Routes,
-            Page::Download,
-            Page::Usage,
-            Page::Diagnostics,
-            Page::Settings,
+    for (width, height) in [(1100, 760), (1024, 684), (920, 640)] {
+        for (page, import) in [
+            (Page::Overview, false),
+            (Page::Routes, false),
+            (Page::Download, false),
+            (Page::Usage, false),
+            (Page::Diagnostics, false),
+            (Page::Settings, false),
+            (Page::Settings, true),
         ] {
-            let _ = app.update(Message::Go(page));
+            // The renderer has no executor for the log reload scheduled by Go.
+            app.page = page;
+            app.dialog = None;
+            if import {
+                let text = "https://example.org\nhttp://invalid.example";
+                app.dialog = Some(Dialog::Import {
+                    editor: text_editor::Content::with_text(text),
+                    feedback: Some(app.services.core.import_nodes(text).unwrap()),
+                });
+            }
             let mut ui = UserInterface::build(
                 app.content(),
                 Size::new(width as f32, height as f32),
@@ -269,8 +375,13 @@ fn render_pages_and_switch_from_sidebar() {
                 .any(|c| c[..3] == [0x13, 0x77, 0xcc]));
             if let Some(dir) = &export {
                 std::fs::create_dir_all(dir).unwrap();
+                let name = if import {
+                    "Import".into()
+                } else {
+                    format!("{page:?}")
+                };
                 image::save_buffer(
-                    dir.join(format!("{page:?}-{width}.png")),
+                    dir.join(format!("{name}-{width}.png")),
                     &pixels,
                     width,
                     height,
@@ -290,7 +401,12 @@ fn render_pages_and_switch_from_sidebar() {
                 &mut clipboard::Null,
                 &mut messages,
             );
-            assert!(matches!(messages.last(), Some(Message::Go(Page::Routes))));
+            assert_eq!(
+                messages
+                    .iter()
+                    .any(|msg| matches!(msg, Message::Go(Page::Routes))),
+                !import
+            );
         }
     }
 }

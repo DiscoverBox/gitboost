@@ -142,6 +142,8 @@ cargo run --release --locked --manifest-path src-iced/Cargo.toml
 
 原型将进程内的 `GIT_CONFIG_GLOBAL` 指向应用数据目录 `pro.gitboost.iced/global.gitconfig`。开启加速和恢复配置都只影响独立配置。可以在“设置”刷新线路并测速，在“路由清单”添加公开仓库，开启加速后到“环境诊断”查看地址解析结果。节点检测和下载会访问网络。
 
+在“设置 → 添加节点”中，每行粘贴一个 HTTPS 代理地址，或粘贴 GitBoost 导出的节点 JSON。部分地址被拒绝时，已通过校验的节点仍会保存，弹窗会列出重复数量和失败原因。Windows 和 macOS 还可以在系统文件对话框中选择导入文件和导出位置，在“环境诊断”中选择本地仓库目录。
+
 **需要验证终端里的 Git 时，先从托盘彻底退出 Tauri，再启动系统模式。**
 
 ```bash
@@ -171,7 +173,7 @@ cargo run --release --locked --manifest-path src-iced/Cargo.toml -- --system-git
 | `npm test` | 前端单元测试 |
 | `npm run test:scripts` | 版本与发布脚本测试 |
 | `cargo test --manifest-path src-tauri/Cargo.toml` | Rust 单元测试 |
-| `cargo test --locked --manifest-path src-iced/Cargo.toml` | 共享核心、Iced 交互与两种窗口尺寸的离屏渲染测试 |
+| `cargo test --locked --manifest-path src-iced/Cargo.toml` | 共享核心、Iced 交互、节点导入导出与三种窗口尺寸的离屏渲染测试 |
 | `npm run test:ui` | Playwright 桌面界面测试 |
 | `npm run test:integration` | 使用真实系统节点和 `git ls-remote` 的核心链路集成测试，需要网络 |
 | `npm run test:all` | 前端、脚本、Rust 和界面测试；不包含需要网络的集成测试 |

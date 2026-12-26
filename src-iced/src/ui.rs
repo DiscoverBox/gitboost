@@ -2,8 +2,8 @@ use super::*;
 use iced::{
     border, color, padding,
     widget::{
-        button, column, container, image, opaque, pick_list, row, scrollable, space, stack, text,
-        text_input, toggler, Column, Text,
+        button, column, container, image, opaque, pick_list, responsive, row, scrollable, space,
+        stack, text, text_input, toggler, Column, Text,
     },
     Bottom, Center, Color, Fill, FillPortion,
 };
@@ -32,13 +32,13 @@ const NAV: [(Page, &str); 6] = [
     (Page::Settings, "设置"),
 ];
 
-fn label(value: impl Into<String>, size: u32) -> Text<'static> {
+fn label<'a>(value: impl Into<String>, size: u32) -> Text<'a> {
     text(value.into()).size(size).color(INK)
 }
-fn bold(value: impl Into<String>, size: u32) -> Text<'static> {
+fn bold<'a>(value: impl Into<String>, size: u32) -> Text<'a> {
     label(value, size).font(BOLD)
 }
-fn hint(value: impl Into<String>) -> Text<'static> {
+fn hint<'a>(value: impl Into<String>) -> Text<'a> {
     label(value, 12).color(MUTED)
 }
 fn line() -> View<'static> {
@@ -155,9 +155,12 @@ fn input<'a>(
 fn header<'a>(title: &str, desc: &str, action: impl Into<View<'a>>) -> View<'a> {
     container(
         row![
-            column![bold(title, 32), label(desc, 13).color(MUTED)]
-                .spacing(10)
-                .width(Fill),
+            column![
+                bold(title, if title.chars().count() > 12 { 30 } else { 32 }),
+                label(desc, 13).color(MUTED)
+            ]
+            .spacing(10)
+            .width(Fill),
             action.into()
         ]
         .spacing(18)
@@ -259,25 +262,35 @@ impl App {
     pub(super) fn content(&self) -> View<'_> {
         let mut layers = stack![];
         if let Some(s) = &self.snapshot {
-            let body = match self.page {
-                Page::Overview => self.overview(s),
-                Page::Routes => self.routes(s),
-                Page::Download => self.downloads(),
-                Page::Diagnostics => self.diagnostics(s),
-                Page::Usage => self.logs(s),
-                Page::Settings => self.settings(s),
-            };
-            let page = container(body)
-                .width(Fill)
-                .max_width(1020)
-                .padding([39, 54]);
-            let scroll = scrollable(page)
-                .id("content")
-                .height(Fill)
-                .width(Fill)
-                .direction(scrollable::Direction::Vertical(
-                    scrollable::Scrollbar::hidden(),
-                ));
+            let scroll = responsive(move |size| {
+                let body = match self.page {
+                    Page::Overview => self.overview(s),
+                    Page::Routes => self.routes(s),
+                    Page::Download => self.downloads(),
+                    Page::Diagnostics => self.diagnostics(s),
+                    Page::Usage => self.logs(s),
+                    Page::Settings => self.settings(s),
+                };
+                let inset = if size.width <= 720. {
+                    22
+                } else if size.width <= 852. {
+                    34
+                } else {
+                    54
+                };
+                let page = container(body)
+                    .width(Fill)
+                    .max_width(1020)
+                    .padding([39, inset]);
+                scrollable(page)
+                    .id("content")
+                    .height(Fill)
+                    .width(Fill)
+                    .direction(scrollable::Direction::Vertical(
+                        scrollable::Scrollbar::new().width(5).scroller_width(5),
+                    ))
+                    .into()
+            });
             let top = if cfg!(windows) { 0 } else { 29 };
             let main = container(scroll).width(Fill).padding(padding::top(top));
             layers = layers.push(row![self.sidebar(s.settings.acceleration_enabled), main]);
@@ -348,7 +361,7 @@ impl App {
                     .font(if selected { BOLD } else { FONT })
                     .size(13),
             )
-            .padding([10, 13])
+            .padding([9, 13])
             .width(Fill)
             .on_press(Message::Go(page))
             .style(move |_, s| {
@@ -477,28 +490,32 @@ impl App {
             .style(move |_| {
                 container::background(ring_color).border(border::rounded(27).width(1).color(WHITE))
             });
-        let detail = match (self.services.system_git, s.environment.include_registered) {
-            (true, true) => "系统配置已注册",
-            (true, false) => "首次开启时注册系统配置",
-            (false, true) => "独立配置已注册",
-            (false, false) => "首次开启时注册独立配置",
+        let config = if self.services.system_git {
+            "系统 Git 配置"
+        } else {
+            "独立 Git 配置"
+        };
+        let detail = if s.environment.include_registered {
+            "配置已注册"
+        } else {
+            "首次开启时自动注册"
         };
         let left = container(
             row![
                 ring,
                 column![
-                    bold("Git 配置", 11).color(SOFT),
+                    bold(config, 11).color(SOFT),
                     bold(if on { "已生效" } else { "未接入" }, 21).color(WHITE),
-                    hint(detail).color(SOFT)
+                    label(detail, 11).color(SOFT)
                 ]
                 .spacing(5)
             ]
-            .spacing(18)
+            .spacing(16)
             .align_y(Center),
         )
         .width(FillPortion(82))
         .center_y(Fill)
-        .padding([18, 28])
+        .padding([18, 21])
         .style(|_| container::background(BLUE).border(border::rounded(border::left(14))));
         let fact = |name: &str, value: String| {
             container(column![label(name, 11).color(MUTED), bold(value, 13)].spacing(5))
@@ -793,6 +810,16 @@ impl App {
     fn diagnostics(&self, s: &AppSnapshot) -> View<'_> {
         let env = &s.environment;
         let check = self.idle(Job::Diagnose(self.path.clone()));
+        let path_row = row![input("仓库本地路径（可留空）", &self.path, Message::Path)
+            .on_submit_maybe(check.clone())];
+        #[cfg(any(windows, target_os = "macos"))]
+        let path_row = path_row.push(btn(
+            "选择目录",
+            self.busy
+                .is_none()
+                .then_some(Message::Pick(Picker::Repository)),
+            false,
+        ));
         let item = |name: &str, value: &str, detail: &str| {
             container(
                 column![hint(name), bold(value, 13), label(detail, 10).color(MUTED)].spacing(8),
@@ -854,12 +881,10 @@ impl App {
                 "可选。检查你主动指定的本地仓库是否设置了显式 pushurl。",
                 space()
             ),
-            row![
-                input("仓库本地路径（可留空）", &self.path, Message::Path).on_submit_maybe(check),
-                btn("清空", Message::Path(String::new()), false)
-            ]
-            .spacing(8)
-            .align_y(Center)
+            path_row
+                .push(btn("清空", Message::Path(String::new()), false))
+                .spacing(8)
+                .align_y(Center)
         ];
         if let Some(report) = &self.report {
             page = page
@@ -990,6 +1015,10 @@ impl App {
     }
 
     fn settings(&self, s: &AppSnapshot) -> View<'_> {
+        #[cfg(any(windows, target_os = "macos"))]
+        let export = self.busy.is_none().then_some(Message::Pick(Picker::Export));
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let export = self.idle(Job::Export(None));
         const INTERVALS: [(&str, u32); 6] = [
             ("关闭", 0),
             ("每小时", 60),
@@ -1089,7 +1118,11 @@ impl App {
                 "自定义节点",
                 "添加并管理自己的代理地址，系统节点由 GitBoost 维护。",
                 row![
-                    btn("添加节点", Message::Dialog(Dialog::Import), false),
+                    btn(
+                        "添加节点",
+                        self.busy.is_none().then_some(Message::AddNodes),
+                        false
+                    ),
                     self.test_button("检测线路")
                 ]
                 .spacing(8)
@@ -1127,7 +1160,7 @@ impl App {
                             .spacing(5)
                             .width(140),
                         link("检测", Message::Run(Job::Test(id.clone()))),
-                        link("管理", Message::Dialog(Dialog::Edit(id.clone())))
+                        link("管理", Message::EditNode(id.clone()))
                     ]
                     .align_y(Center)
                     .spacing(10),
@@ -1175,7 +1208,7 @@ impl App {
         ))
         .push(
             row![
-                btn("导出自定义节点", self.idle(Job::Export), false),
+                btn("导出自定义节点", export, false),
                 btn("清理日志", self.idle(Job::Clear), false),
                 btn("恢复 Git 配置", self.idle(Job::Restore), false)
             ]
@@ -1189,7 +1222,7 @@ impl App {
         .into()
     }
 
-    fn modal(&self, dialog: &Dialog, s: &AppSnapshot) -> View<'_> {
+    fn modal<'a>(&'a self, dialog: &'a Dialog, s: &AppSnapshot) -> View<'a> {
         let (title, body, action): (&str, View, View) = match dialog {
             Dialog::Consent => {
                 let scope = if s.settings.route_scope == RouteScope::Global {
@@ -1216,22 +1249,61 @@ impl App {
                 .into(),
                 btn("切换到 GitBoost", self.idle(Job::ReplaceTrace), true),
             ),
-            Dialog::Import => {
-                let msg = self
-                    .idle(Job::Import(self.input.clone()))
-                    .filter(|_| !self.input.trim().is_empty());
-                let field = input(
-                    "https://example.com/https://github.com/",
-                    &self.input,
-                    Message::Input,
-                )
-                .on_submit_maybe(msg.clone());
-                let body = column![hint("粘贴 HTTPS 代理地址或单行节点 JSON。"), field].spacing(12);
-                ("添加自定义节点", body.into(), btn("导入", msg, true))
+            Dialog::Import { editor, feedback } => {
+                let field = text_editor(editor)
+                    .id("node-import")
+                    .placeholder("https://proxy.example")
+                    .height(132)
+                    .padding(11)
+                    .size(13)
+                    .on_action(Message::EditImport)
+                    .style(|theme, state| text_editor::Style {
+                        background: color!(0xfbfdff).into(),
+                        border: border::rounded(8).width(1).color(
+                            if matches!(state, text_editor::Status::Focused { .. }) {
+                                BLUE
+                            } else {
+                                EDGE
+                            },
+                        ),
+                        value: INK,
+                        ..text_editor::default(theme, state)
+                    });
+                let mut body = column![
+                    label("每行输入一个 HTTPS 代理地址，也可以粘贴节点 JSON。", 13),
+                    field,
+                    hint("会自动补全 GitHub 重写路径。请勿包含账号、密码、令牌或查询参数。")
+                ]
+                .spacing(10);
+                if let Some(result) = feedback {
+                    body = body.push(bold(
+                        format!(
+                            "新增 {} 个，重复 {} 个，未添加 {} 个",
+                            result.imported,
+                            result.duplicates,
+                            result.rejected.len()
+                        ),
+                        12,
+                    ));
+                    if !result.rejected.is_empty() {
+                        let errors = Column::with_children(result.rejected.iter().map(|item| {
+                            column![label(&item.input, 12), hint(&item.reason).color(RED)]
+                                .spacing(3)
+                                .into()
+                        }))
+                        .spacing(9);
+                        body = body.push(scrollable(errors).height(96));
+                    }
+                }
+                let add =
+                    (self.busy.is_none() && !editor.is_empty()).then_some(Message::SubmitImport);
+                ("添加自定义节点", body.into(), btn("添加", add, true))
             }
             Dialog::Edit(id) => {
                 let enabled = s.nodes.iter().any(|n| &n.node.id == id && n.node.enabled);
-                let save = self.idle(Job::Rename(id.clone(), self.input.clone()));
+                let save = self
+                    .idle(Job::Rename(id.clone(), self.input.trim().into()))
+                    .filter(|_| !self.input.trim().is_empty());
                 let toggle = btn(
                     if enabled {
                         "停用节点"
@@ -1244,7 +1316,18 @@ impl App {
                 let delete = btn("删除节点", self.idle(Job::DeleteNode(id.clone())), false);
                 let body = column![
                     hint("节点名称"),
-                    input("名称", &self.input, Message::Input).on_submit_maybe(save.clone()),
+                    input("名称", &self.input, Message::Input)
+                        .id("node-name")
+                        .on_submit_maybe(save.clone()),
+                    hint("重写前缀"),
+                    label(
+                        s.nodes
+                            .iter()
+                            .find(|n| &n.node.id == id)
+                            .map(|n| n.node.rewrite_base.as_str())
+                            .unwrap_or("—"),
+                        12
+                    ),
                     row![toggle, delete].spacing(8)
                 ]
                 .spacing(12);
@@ -1256,15 +1339,34 @@ impl App {
         } else {
             btn("取消", Message::Cancel, false)
         };
+        let actions = row![];
+        #[cfg(any(windows, target_os = "macos"))]
+        let actions = if matches!(dialog, Dialog::Import { .. }) {
+            actions.push(btn(
+                "从 JSON 导入",
+                self.busy.is_none().then_some(Message::Pick(Picker::Import)),
+                false,
+            ))
+        } else {
+            actions
+        };
         container(
             column![
                 row![bold(title, 18).width(Fill), link("关闭", Message::Cancel)],
                 body,
-                row![space().width(Fill), cancel, action].spacing(10)
+                actions
+                    .push(space().width(Fill))
+                    .push(cancel)
+                    .push(action)
+                    .spacing(10)
             ]
             .spacing(22),
         )
-        .width(490)
+        .width(if matches!(dialog, Dialog::Import { .. }) {
+            540
+        } else {
+            490
+        })
         .padding(26)
         .style(card)
         .into()

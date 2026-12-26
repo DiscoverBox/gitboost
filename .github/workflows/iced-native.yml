@@ -52,6 +52,16 @@ jobs:
           restore-keys: desktop-${{ matrix.platform }}-
       - name: Build Iced release
         run: cargo build --locked --release --manifest-path src-iced/Cargo.toml --target ${{ matrix.target }}
+      - name: Test Iced interactions and layouts on the native target
+        env:
+          GITBOOST_SCREENSHOTS: ${{ github.workspace }}/iced-screens
+        run: cargo test --release --locked --manifest-path src-iced/Cargo.toml --target ${{ matrix.target }} --bin gitboost-iced
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iced-screens-${{ matrix.platform }}
+          path: iced-screens/*.png
+          if-no-files-found: error
+          retention-days: 7
       - name: Build Tauri release
         run: |
           npm ci

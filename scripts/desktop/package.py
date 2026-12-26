@@ -104,6 +104,20 @@ def check_installed_launch(exe):
                          'installed app window and tray', 20)
         time.sleep(2)
         compare.screen(proc.pid, 'GitBoostIced-installed')
+        if WIN:
+            assert ui.client_fits(proc.pid), 'initial window cropped by display'
+        ui.focus(proc.pid)
+        ui.click(proc.pid, 60, 290)
+        time.sleep(1)
+        compare.screen(proc.pid, 'GitBoostIced-diagnostics')
+        width = ui.logical_width(proc.pid)
+        inset = 22 if width <= 948 else 34 if width <= 1080 else 54
+        ui.click(proc.pid, -inset - 100, 409)
+        compare.wait_for(lambda: ui.picker(proc.pid), 'native directory picker', 15)
+        time.sleep(.8)
+        ui.escape()
+        compare.wait_for(lambda: not ui.picker(proc.pid), 'directory picker cancellation')
+        time.sleep(.7)
         ui.close(proc.pid)
         compare.wait_for(lambda: compare.check(proc, False), 'installed close to tray')
         assert ui.tray(proc.pid)
@@ -146,7 +160,7 @@ if __name__ == '__main__':
         data = json.loads(report.read_bytes())
         check_installed_launch(Path(os.environ['ICED_EXECUTABLE']))
         data.update(launch='Start menu shortcut' if WIN else 'LaunchServices',
-                    closedToTray=True)
+                    closedToTray=True, directoryPickerCancelled=True)
     elif sys.argv[1:] == ['uninstall']:
         data = json.loads(report.read_bytes())
         uninstall(Path(os.environ['ICED_EXECUTABLE']))

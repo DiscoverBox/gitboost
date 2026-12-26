@@ -10,16 +10,65 @@ use gitboost_iced::desktop::{self, Desktop};
 use services::Services;
 
 use gitboost_iced::{core::AppCore, downloads, models::*};
-use iced::{futures::SinkExt, keyboard, window, Element, Font, Size, Subscription, Task, Theme};
-use std::{path::Path, sync::Arc, time::Duration};
+use iced::{
+    futures::SinkExt, keyboard, widget::text_editor, window, Element, Font, Size, Subscription,
+    Task, Theme,
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 const ICON: &[u8] = include_bytes!("../../src-tauri/icons/128x128.png");
 #[cfg(target_os = "macos")]
-const FONT: Font = Font::with_name("PingFang SC");
+// Use a proportional Latin face. Advanced shaping selects the system CJK
+// fallback per script, including on macOS versions with hidden PingFang faces.
+const FONT: Font = Font::with_name("Helvetica Neue");
 #[cfg(windows)]
 const FONT: Font = Font::with_name("Microsoft YaHei UI");
 #[cfg(not(any(windows, target_os = "macos")))]
 const FONT: Font = Font::with_name("Noto Sans CJK SC");
+const DEFAULT_SIZE: Size = Size::new(1100., 760.);
+const MIN_SIZE: Size = Size::new(920., 640.);
+
+#[cfg(any(windows, test))]
+fn fit_window(work: Size) -> Size {
+    // Reserve room for the system title bar, resize borders and a little space
+    // between the frame and the edges of the desktop.
+    Size::new(
+        (work.width - 32.).clamp(1., DEFAULT_SIZE.width),
+        (work.height - 64.).clamp(1., DEFAULT_SIZE.height),
+    )
+}
+
+#[cfg(windows)]
+fn initial_window() -> (Size, window::Position) {
+    use windows_sys::Win32::{
+        Foundation::RECT,
+        UI::{
+            HiDpi::GetDpiForSystem,
+            WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWORKAREA},
+        },
+    };
+    let mut area = RECT::default();
+    // SAFETY: SPI_GETWORKAREA writes one RECT to the supplied buffer.
+    if unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) } == 0 {
+        return (DEFAULT_SIZE, window::Position::Centered);
+    }
+    // SAFETY: GetDpiForSystem has no arguments or preconditions.
+    let scale = unsafe { GetDpiForSystem() }.max(96) as f32 / 96.;
+    let work = Size::new(
+        (area.right - area.left) as f32 / scale,
+        (area.bottom - area.top) as f32 / scale,
+    );
+    let size = fit_window(work);
+    let origin = iced::Point::new(
+        area.left as f32 / scale + (work.width - size.width) / 2. - 8.,
+        area.top as f32 / scale + (work.height - size.height) / 2. - 20.,
+    );
+    (size, window::Position::Specific(origin))
+}
 
 #[cfg(target_os = "macos")]
 fn release_window_memory() {
@@ -107,12 +156,22 @@ enum Page {
     Settings,
 }
 
-#[derive(Debug, Clone)]
 enum Dialog {
     Consent,
     Conflict(String),
-    Import,
+    Import {
+        editor: text_editor::Content,
+        feedback: Option<ImportResult>,
+    },
     Edit(String),
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[derive(Debug, Clone, Copy)]
+enum Picker {
+    Import,
+    Export,
+    Repository,
 }
 
 #[derive(Debug, Clone)]
@@ -140,7 +199,9 @@ enum Job {
     Clear,
     Save(u32, String),
     Import(String),
-    Export,
+    #[cfg(any(test, windows, target_os = "macos"))]
+    ImportFile(PathBuf),
+    Export(Option<PathBuf>),
     Rename(String, String),
     EnableNode(String, bool),
     DeleteNode(String),
@@ -153,6 +214,7 @@ enum ResultData {
     Conflict(String),
     Report(DiagnosticReport),
     Download(DownloadAttempt),
+    Imported(ImportResult),
     Note(String),
 }
 
@@ -224,25 +286,19 @@ impl Job {
             Self::Usage(enabled) => core.set_usage_logging(*enabled)?,
             Self::Clear => core.clear_logs()?,
             Self::Save(minutes, level) => core.update_settings(*minutes, level)?,
-            Self::Import(input) => {
-                let result = core.import_nodes(input)?;
-                let stats = format!(
-                    "新增 {} 个，重复 {} 个，失败 {} 个",
-                    result.imported,
-                    result.duplicates,
-                    result.rejected.len()
-                );
-                if let Some(failure) = result.rejected.first() {
-                    return Err(format!("{stats}。{}", failure.reason));
-                }
-                return Ok(ResultData::Note(stats));
-            }
+            Self::Import(input) => return core.import_nodes(input).map(ResultData::Imported),
+            #[cfg(any(test, windows, target_os = "macos"))]
+            Self::ImportFile(path) => return core.import_node_file(path).map(ResultData::Imported),
             Self::Rename(id, name) => core.rename_node(id, name)?,
             Self::EnableNode(id, enabled) => core.set_node_enabled(id, *enabled)?,
             Self::DeleteNode(id) => core.delete_node(id)?,
-            Self::Export => {
-                let dir = dirs::download_dir().ok_or("无法定位下载目录")?;
-                let file = dir.join(format!("GitBoost-{}.json", uuid::Uuid::new_v4()));
+            Self::Export(destination) => {
+                let file = match destination {
+                    Some(path) => path.clone(),
+                    None => dirs::download_dir()
+                        .ok_or("无法定位下载目录")?
+                        .join(format!("GitBoost-{}.json", uuid::Uuid::new_v4())),
+                };
                 core.export_nodes(&file)?;
                 return Ok(ResultData::Note(format!("已导出到 {}", file.display())));
             }
@@ -284,7 +340,14 @@ enum Message {
     Path(String),
     Minutes(u32),
     Level(&'static str),
-    Dialog(Dialog),
+    EditNode(String),
+    AddNodes,
+    EditImport(text_editor::Action),
+    SubmitImport,
+    #[cfg(any(windows, target_os = "macos"))]
+    Pick(Picker),
+    #[cfg(any(windows, target_os = "macos"))]
+    Picked(window::Id, Picker, Option<PathBuf>),
     Input(String),
     Cancel,
     Copy(String),
@@ -297,6 +360,8 @@ struct App {
     #[cfg(any(windows, target_os = "macos"))]
     login: Result<bool, String>,
     reload_pending: bool,
+    #[cfg(any(windows, target_os = "macos"))]
+    picking: bool,
     window: Option<window::Id>,
     #[cfg(any(windows, target_os = "macos"))]
     tray: Option<tray::Tray>,
@@ -327,6 +392,8 @@ impl App {
             login: services.autostart(),
             services,
             reload_pending: false,
+            #[cfg(any(windows, target_os = "macos"))]
+            picking: false,
             window: None,
             page: Page::Overview,
             snapshot: None,
@@ -355,10 +422,14 @@ impl App {
         if let Some(id) = self.window {
             return window::minimize(id, false).chain(window::gain_focus(id));
         }
+        #[cfg(windows)]
+        let (size, position) = initial_window();
+        #[cfg(not(windows))]
+        let (size, position) = (DEFAULT_SIZE, window::Position::Centered);
         let (id, open) = window::open(window::Settings {
-            size: Size::new(1100., 760.),
-            min_size: Some(Size::new(920., 640.)),
-            position: window::Position::Centered,
+            size,
+            min_size: Some(MIN_SIZE.min(size)),
+            position,
             icon: image::load_from_memory(ICON).ok().and_then(|i| {
                 window::icon::from_rgba(i.to_rgba8().into_raw(), i.width(), i.height()).ok()
             }),
@@ -405,6 +476,10 @@ impl App {
     }
 
     fn run(&mut self, job: Job) -> Task<Message> {
+        #[cfg(any(windows, target_os = "macos"))]
+        if self.picking && matches!(job, Job::CheckPool) {
+            return Task::none();
+        }
         if self.busy.is_some() || (self.dialog.is_some() && matches!(job, Job::CheckPool)) {
             return Task::none();
         }
@@ -438,7 +513,10 @@ impl App {
                     let _ = progress.clone().try_send(Message::Progress(n, total));
                 });
                 // Refresh after partial mutations too (e.g. some imported nodes were rejected).
-                let snapshot = if result.is_err() || matches!(job, Job::Refresh | Job::Import(_)) {
+                let snapshot = if result.is_err()
+                    || matches!(job, Job::Refresh)
+                    || matches!(result, Ok(ResultData::Imported(_)))
+                {
                     core.snapshot().ok()
                 } else {
                     None
@@ -531,6 +609,19 @@ impl App {
                 msg
             }
             Ok(ResultData::Note(msg)) => msg,
+            Ok(ResultData::Imported(result)) => {
+                let note = format!(
+                    "已添加 {} 个节点，跳过 {} 个重复地址",
+                    result.imported, result.duplicates
+                );
+                if result.imported > 0 && result.rejected.is_empty() {
+                    self.dialog = None;
+                } else if let Some(Dialog::Import { feedback, .. }) = &mut self.dialog {
+                    *feedback = Some(result);
+                    return Task::none();
+                }
+                note
+            }
             Ok(ResultData::Snapshot(s)) => {
                 self.apply_snapshot(s);
                 match job {
@@ -552,10 +643,7 @@ impl App {
                 .into()
             }
         };
-        if matches!(
-            job,
-            Some(Job::Rename(..) | Job::DeleteNode(_) | Job::Import(_))
-        ) {
+        if matches!(job, Some(Job::Rename(..) | Job::DeleteNode(_))) {
             self.dialog = None;
         }
         if let Some(e) = log_error {
@@ -617,6 +705,10 @@ impl App {
             }
             Message::Closed(id) if Some(id) == self.window => {
                 self.window = None;
+                #[cfg(any(windows, target_os = "macos"))]
+                {
+                    self.picking = false;
+                }
                 #[cfg(any(windows, target_os = "macos"))]
                 if self.tray.is_some() {
                     #[cfg(target_os = "macos")]
@@ -691,17 +783,104 @@ impl App {
             }
             Message::Minutes(value) => self.minutes = value,
             Message::Level(value) => self.level = value,
-            Message::Dialog(d) => {
-                self.input = match &d {
-                    Dialog::Edit(id) => self
-                        .snapshot
-                        .as_ref()
-                        .and_then(|s| s.nodes.iter().find(|n| &n.node.id == id))
-                        .map(|n| n.node.name.clone())
-                        .unwrap_or_default(),
-                    _ => String::new(),
+            Message::EditNode(id) => {
+                self.input = self
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.nodes.iter().find(|n| n.node.id == id))
+                    .map(|n| n.node.name.clone())
+                    .unwrap_or_default();
+                self.dialog = Some(Dialog::Edit(id));
+                return iced::widget::operation::focus("node-name");
+            }
+            Message::AddNodes => {
+                self.dialog = Some(Dialog::Import {
+                    editor: text_editor::Content::new(),
+                    feedback: None,
+                });
+                return iced::widget::operation::focus("node-import");
+            }
+            Message::EditImport(action) => {
+                if let Some(Dialog::Import { editor, feedback }) = &mut self.dialog {
+                    if action.is_edit() {
+                        if self.busy.is_some() {
+                            return Task::none();
+                        }
+                        *feedback = None;
+                    }
+                    editor.perform(action);
+                }
+            }
+            Message::SubmitImport => {
+                if let Some(Dialog::Import { editor, .. }) = &self.dialog {
+                    let value = editor.text();
+                    if !value.trim().is_empty() {
+                        return self.run(Job::Import(value));
+                    }
+                }
+            }
+            #[cfg(any(windows, target_os = "macos"))]
+            Message::Pick(picker) => {
+                use iced::futures::FutureExt;
+                let Some(id) = self.window else {
+                    return Task::none();
                 };
-                self.dialog = Some(d);
+                if self.picking || self.busy.is_some() {
+                    return Task::none();
+                }
+                self.picking = true;
+                // Create the sheet with a live native parent on the window
+                // thread. Await its result without blocking the event loop.
+                return window::run(id, move |parent| {
+                    let panel = rfd::AsyncFileDialog::new().set_parent(parent);
+                    match picker {
+                        Picker::Import => panel
+                            .set_title("导入自定义节点")
+                            .add_filter("GitBoost 节点", &["json"])
+                            .pick_file()
+                            .boxed(),
+                        Picker::Export => panel
+                            .set_title("导出自定义节点")
+                            .set_file_name("gitboost-nodes.json")
+                            .add_filter("GitBoost 节点", &["json"])
+                            .save_file()
+                            .boxed(),
+                        Picker::Repository => {
+                            panel.set_title("选择本地 Git 仓库").pick_folder().boxed()
+                        }
+                    }
+                })
+                .then(move |selection| {
+                    Task::perform(selection, move |file| {
+                        Message::Picked(id, picker, file.map(|f| f.path().to_owned()))
+                    })
+                });
+            }
+            #[cfg(any(windows, target_os = "macos"))]
+            Message::Picked(id, picker, selected) => {
+                if self.window != Some(id) {
+                    return Task::none();
+                }
+                self.picking = false;
+                let Some(path) = selected else {
+                    return Task::none();
+                };
+                if self.busy.is_some() {
+                    return self.notify("正在处理其他任务，请稍后再试", true);
+                }
+                match picker {
+                    Picker::Import if matches!(self.dialog, Some(Dialog::Import { .. })) => {
+                        return self.run(Job::ImportFile(path))
+                    }
+                    Picker::Import => {}
+                    Picker::Export => return self.run(Job::Export(Some(path))),
+                    Picker::Repository => {
+                        return match path.into_os_string().into_string() {
+                            Ok(path) => self.update(Message::Path(path)),
+                            Err(_) => self.notify("请选择路径为有效 Unicode 的仓库", true),
+                        }
+                    }
+                }
             }
             Message::Input(value) => {
                 if self.busy.is_none() {
