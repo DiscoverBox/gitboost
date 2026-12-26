@@ -24,6 +24,33 @@ fn desktop_window_leaves_room_for_the_title_bar_and_taskbar() {
     assert_eq!(fit_window(Size::new(900., 650.)), Size::new(868., 586.));
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_chinese_page_titles_use_one_face_per_weight() {
+    use iced::advanced::graphics::text::{
+        cosmic_text::{Buffer, Metrics, Shaping},
+        font_system, to_attributes,
+    };
+    let (regular, emphasis) = *ui::CHINESE;
+    let mut fonts = font_system().write().unwrap();
+    let system = fonts.raw();
+    for font in [regular, emphasis] {
+        let mut buffer = Buffer::new(system, Metrics::new(30., 36.));
+        buffer.set_text(
+            system,
+            "总览路由清单文件下载使用日志环境诊断设置",
+            &to_attributes(font),
+            Shaping::Advanced,
+            None,
+        );
+        let ids = buffer
+            .layout_runs()
+            .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.font_id))
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(ids.len(), 1, "mixed Chinese glyphs for {font:?}");
+    }
+}
+
 #[tokio::test]
 async fn multiline_import_keeps_feedback_and_round_trips_a_json_file() {
     use iced::futures::StreamExt;

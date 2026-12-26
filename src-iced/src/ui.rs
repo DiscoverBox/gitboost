@@ -23,6 +23,63 @@ const BOLD: Font = Font {
     weight: iced::font::Weight::Bold,
     ..FONT
 };
+
+// On macOS a requested 700 weight may not exist for the Chinese family.
+// cosmic-text then picks fallback faces character by character. Pick actual
+// installed weights once on first use and keep only the two descriptors.
+#[cfg(target_os = "macos")]
+pub(super) static CHINESE: LazyLock<(Font, Font)> = LazyLock::new(|| {
+    use iced::advanced::graphics::text::{cosmic_text::fontdb, font_system};
+    use iced::font::Weight;
+    let Ok(mut fonts) = font_system().write() else {
+        return (FONT, BOLD);
+    };
+    let system = fonts.raw();
+    for name in [
+        "PingFang SC",
+        ".PingFang SC",
+        "Hiragino Sans GB",
+        "Heiti SC",
+        "STHeiti",
+        "Noto Sans CJK SC",
+        "Arial Unicode MS",
+        "Songti SC",
+    ] {
+        let mut find = |weight| {
+            let id = system.db().query(&fontdb::Query {
+                families: &[fontdb::Family::Name(name)],
+                weight,
+                ..Default::default()
+            })?;
+            let weight = system.db().face(id)?.weight;
+            let face = system.get_font(id, weight)?;
+            let chars = face.as_swash().charmap();
+            if !"设置环境诊断线路清单文件下载"
+                .chars()
+                .all(|c| chars.map(c) != 0)
+            {
+                return None;
+            }
+            let weight = match weight {
+                fontdb::Weight::LIGHT => Weight::Light,
+                fontdb::Weight::NORMAL => Weight::Normal,
+                fontdb::Weight::MEDIUM => Weight::Medium,
+                fontdb::Weight::SEMIBOLD => Weight::Semibold,
+                fontdb::Weight::BOLD => Weight::Bold,
+                _ => return None,
+            };
+            Some(Font {
+                weight,
+                ..Font::with_name(name)
+            })
+        };
+        if let Some(regular) = find(fontdb::Weight::NORMAL) {
+            return (regular, find(fontdb::Weight::SEMIBOLD).unwrap_or(regular));
+        }
+    }
+    (FONT, BOLD)
+});
+
 const NAV: [(Page, &str); 6] = [
     (Page::Overview, "总览"),
     (Page::Routes, "路由清单"),
@@ -32,11 +89,23 @@ const NAV: [(Page, &str); 6] = [
     (Page::Settings, "设置"),
 ];
 
+fn ui_text<'a>(value: impl Into<String>, size: u32, font: Font) -> Text<'a> {
+    let value = value.into();
+    #[cfg(target_os = "macos")]
+    let font = if value.is_ascii() {
+        font
+    } else if font == BOLD {
+        CHINESE.1
+    } else {
+        CHINESE.0
+    };
+    text(value).size(size).font(font)
+}
 fn label<'a>(value: impl Into<String>, size: u32) -> Text<'a> {
-    text(value.into()).size(size).color(INK)
+    ui_text(value, size, FONT).color(INK)
 }
 fn bold<'a>(value: impl Into<String>, size: u32) -> Text<'a> {
-    label(value, size).font(BOLD)
+    ui_text(value, size, BOLD).color(INK)
 }
 fn hint<'a>(value: impl Into<String>) -> Text<'a> {
     label(value, 12).color(MUTED)
@@ -108,14 +177,14 @@ fn button_style(status: button::Status, primary: bool) -> button::Style {
 }
 
 fn btn(title: impl Into<String>, msg: impl Into<Option<Message>>, primary: bool) -> View<'static> {
-    button(text(title.into()).size(12).font(BOLD).center())
+    button(ui_text(title, 12, BOLD).center())
         .on_press_maybe(msg.into())
         .padding([7, 13])
         .style(move |_, s| button_style(s, primary))
         .into()
 }
 fn link(title: impl Into<String>, msg: Message) -> View<'static> {
-    button(text(title.into()).size(12))
+    button(ui_text(title, 12, FONT))
         .on_press(msg)
         .padding([4, 5])
         .style(|_, s| button::Style {
@@ -204,7 +273,7 @@ fn empty(title: &str, detail: &str) -> View<'static> {
 }
 fn switch(on: bool, first: (&str, Job), second: (&str, Job)) -> View<'static> {
     let option = |(name, job): (&str, Job), active| {
-        button(text(name.to_owned()).center().size(11))
+        button(ui_text(name, 11, FONT).center())
             .width(82)
             .padding([5, 3])
             .on_press(Message::Run(job))
@@ -356,28 +425,24 @@ impl App {
         )));
         let nav = Column::with_children(NAV.into_iter().map(|(page, title)| {
             let selected = self.page == page;
-            button(
-                text(title)
-                    .font(if selected { BOLD } else { FONT })
-                    .size(13),
-            )
-            .padding([9, 13])
-            .width(Fill)
-            .on_press(Message::Go(page))
-            .style(move |_, s| {
-                if selected {
-                    button_style(s, true)
-                } else {
-                    button::Style {
-                        background: (s == button::Status::Hovered)
-                            .then_some(color!(0xd3ecfc).into()),
-                        text_color: color!(0x365a74),
-                        border: border::rounded(9),
-                        ..Default::default()
+            button(ui_text(title, 13, if selected { BOLD } else { FONT }))
+                .padding([9, 13])
+                .width(Fill)
+                .on_press(Message::Go(page))
+                .style(move |_, s| {
+                    if selected {
+                        button_style(s, true)
+                    } else {
+                        button::Style {
+                            background: (s == button::Status::Hovered)
+                                .then_some(color!(0xd3ecfc).into()),
+                            text_color: color!(0x365a74),
+                            border: border::rounded(9),
+                            ..Default::default()
+                        }
                     }
-                }
-            })
-            .into()
+                })
+                .into()
         }))
         .spacing(4);
         let author = button(
