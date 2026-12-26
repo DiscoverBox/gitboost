@@ -197,3 +197,5 @@ npm run release -- 0.3.0
 ## License
 
 本项目采用 [**GNU General Public License v3.0（GPL-3.0）**](LICENSE) 开源。
+
+在「设置 → 第三方许可」中可以离线查看[来源和许可声明](NOTICE)。安装包内也附有 `NOTICE` 文件。

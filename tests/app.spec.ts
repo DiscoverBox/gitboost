@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import type { AppSnapshot } from "../src/types";
 
@@ -640,12 +641,38 @@ test("open-source project links stay visible and open the expected GitHub pages"
   expect(projectLinkBox && projectLinkBox.y + projectLinkBox.height).toBeLessThanOrEqual(navigationBox?.y ?? 0);
   await author.getByRole("button", { name: "DiscoverBox github.com/DiscoverBox" }).click();
   await projectLink.click();
+  await page.getByRole("button", { name: "设置", exact: true }).click();
+  const about = page.locator(".about-line");
+  await expect(about).not.toContainText("MirrorHub");
+  await about.getByRole("button", { name: "第三方许可" }).click();
+  const licenses = page.getByRole("dialog", { name: "第三方许可" });
+  await expect(licenses).toContainText("部分节点由 MirrorHub 提供");
+  await licenses.getByRole("button", { name: "MirrorHub" }).click();
 
   const opened = await page.evaluate(() => (window as typeof window & { __openedProjectLinks: string[] }).__openedProjectLinks);
   expect(opened).toEqual([
     "https://github.com/DiscoverBox",
     "https://github.com/DiscoverBox/gitboost",
+    "https://github.com/mihsian77/MirrorHub",
   ]);
+});
+
+test("MirrorHub notice is readable offline at the minimum window size", async ({ page, context }) => {
+  await page.setViewportSize({ width: 920, height: 640 });
+  await page.goto("/");
+  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await context.setOffline(true);
+  const about = page.locator(".about-line");
+  await about.getByRole("button", { name: "第三方许可" }).click();
+  const dialog = page.getByRole("dialog", { name: "第三方许可" });
+  await expect(dialog).toBeInViewport({ ratio: 1 });
+  const notice = readFileSync(new URL("../NOTICE", import.meta.url), "utf8");
+  expect(notice).toContain("Copyright (c) 2026 mihsian77");
+  await expect(dialog.locator("pre")).toHaveText(notice);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(about).toBeInViewport();
+  expect(await about.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
 });
 
 test("node import keeps failures open and reports actual results", async ({ page }) => {

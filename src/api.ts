@@ -57,6 +57,7 @@ const browserUsageMock: UsageLogSnapshot = {
 const projectLinks = {
   author: "https://github.com/DiscoverBox",
   repository: "https://github.com/DiscoverBox/gitboost",
+  mirrorhub: "https://github.com/mihsian77/MirrorHub",
 } as const;
 
 function inTauri(): boolean {

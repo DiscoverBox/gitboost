@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { disable as disableAutostart, enable as enableAutostart, isEnabled as autostartEnabled } from "@tauri-apps/plugin-autostart";
 import packageMetadata from "../package.json";
+import mirrorHubNotice from "../NOTICE?raw";
 import { api, getSnapshot } from "./api";
 import type { AppSnapshot, DiagnosticReport, DownloadTarget, ImportResult, NodeEntry, NodeTestProgress, PageKey, RouteScope, UsageLogSnapshot } from "./types";
 import { currentNode, formatLatency, formatRelativeTime, friendlyError, statusLabel, statusTone, successRate } from "./utils";
@@ -137,7 +138,7 @@ export default function App() {
   const nodeTestRunning = nodeTestProgress !== null;
 
   const reload = useCallback(async () => setSnapshot(await getSnapshot()), []);
-  const openProjectLink = useCallback((target: "author" | "repository") => {
+  const openProjectLink = useCallback((target: Parameters<typeof api.openProjectLink>[0]) => {
     api.openProjectLink(target).catch((error) => setToast({ kind: "error", ...friendlyError(error) }));
   }, []);
   useEffect(() => { reload().catch((error) => setToast({ kind: "error", ...friendlyError(error) })); }, [reload]);
@@ -211,7 +212,7 @@ export default function App() {
         {page === "downloads" && <Downloads busy={busy} run={run} />}
         {page === "usage" && <UsageLogs snapshot={snapshot} busy={busy} run={run} />}
         {page === "diagnostics" && <Diagnostics snapshot={snapshot} busy={busy} />}
-        {page === "settings" && <Settings snapshot={snapshot} busy={busy} nodeTestProgress={nodeTestProgress} nodeTestRunning={nodeTestRunning} run={run} onImport={() => setImportOpen(true)} />}
+        {page === "settings" && <Settings snapshot={snapshot} busy={busy} nodeTestProgress={nodeTestProgress} nodeTestRunning={nodeTestRunning} run={run} onImport={() => setImportOpen(true)} onOpenMirrorHub={() => openProjectLink("mirrorhub")} />}
       </main>
       {toast && (
         <div className={`toast toast--${toast.kind}`} role={toast.kind === "error" ? "alert" : "status"}>
@@ -553,12 +554,13 @@ function UsageLogs({ snapshot, busy, run }: { snapshot: AppSnapshot; busy: strin
   );
 }
 
-function Settings({ snapshot, busy, nodeTestProgress, nodeTestRunning, run, onImport }: { snapshot: AppSnapshot; busy: string | null; nodeTestProgress: NodeTestProgress | null; nodeTestRunning: boolean; run: Runner; onImport: () => void }) {
+function Settings({ snapshot, busy, nodeTestProgress, nodeTestRunning, run, onImport, onOpenMirrorHub }: { snapshot: AppSnapshot; busy: string | null; nodeTestProgress: NodeTestProgress | null; nodeTestRunning: boolean; run: Runner; onImport: () => void; onOpenMirrorHub: () => void }) {
   const [minutes, setMinutes] = useState(snapshot.settings.healthCheckMinutes);
   const [logLevel, setLogLevel] = useState(snapshot.settings.logLevel);
   const [launchAtLogin, setLaunchAtLogin] = useState(snapshot.settings.launchAtLogin);
   const [mcpEnabled, setMcpEnabled] = useState(snapshot.settings.mcpEnabled);
   const [appVersion, setAppVersion] = useState(packageMetadata.version);
+  const [noticeOpen, setNoticeOpen] = useState(false);
   useEffect(() => { autostartEnabled().then(setLaunchAtLogin).catch(() => undefined); }, []);
   useEffect(() => { setMcpEnabled(snapshot.settings.mcpEnabled); }, [snapshot.settings.mcpEnabled]);
   useEffect(() => {
@@ -589,7 +591,17 @@ function Settings({ snapshot, busy, nodeTestProgress, nodeTestRunning, run, onIm
       </section>
       <CustomNodeSettings snapshot={snapshot} busy={busy} nodeTestProgress={nodeTestProgress} nodeTestRunning={nodeTestRunning} run={run} onImport={onImport} />
       <section className="section-block maintenance"><div className="section-title"><div><h2>数据与恢复</h2><p>恢复只清空 GitBoost 自己的重写规则，不修改仓库 remote。</p></div></div><div className="maintenance-actions"><Button busy={busy === "export"} onClick={() => saveNodes().catch(() => undefined)}>导出自定义节点</Button><Button busy={busy === "clear-logs"} onClick={() => run("clear-logs", api.clearLogs, "本地日志已清理").catch(() => undefined)}>清理日志</Button><Button tone="danger" busy={busy === "restore"} onClick={() => run("restore", api.restoreGitConfig, "GitBoost 配置已恢复为直连").catch(() => undefined)}>恢复 Git 配置</Button></div></section>
-      <div className="about-line"><span>GitBoost {appVersion} · macOS / Windows</span><span>本地运行 · 无账号 · 无遥测</span></div>
+      <footer className="about-line">
+        <span>GitBoost {appVersion} · macOS / Windows</span>
+        <button type="button" onClick={() => setNoticeOpen(true)}>第三方许可</button>
+        <span>本地运行 · 无账号 · 无遥测</span>
+      </footer>
+      {noticeOpen && (
+        <Modal title="第三方许可" onClose={() => setNoticeOpen(false)}>
+          <p className="license-source">部分节点由 <button type="button" onClick={onOpenMirrorHub} title="打开 MirrorHub 项目仓库">MirrorHub<ExternalLinkIcon /></button> 提供</p>
+          <pre className="modal-body license-text" tabIndex={0}>{mirrorHubNotice}</pre>
+        </Modal>
+      )}
     </div>
   );
 }

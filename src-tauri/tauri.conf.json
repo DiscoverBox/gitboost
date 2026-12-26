@@ -32,6 +32,9 @@
   "bundle": {
     "active": true,
     "targets": ["dmg", "app"],
+    "resources": {
+      "../NOTICE": "NOTICE"
+    },
     "category": "DeveloperTool",
     "shortDescription": "GitHub 公开 HTTPS 仓库读取加速",
     "longDescription": "保持原始 GitHub 地址不变，通过用户选择的外部节点加速公开 HTTPS 仓库读取。",

@@ -61,6 +61,7 @@ fn project_link(target: &str) -> CommandResult<&'static str> {
     match target {
         "author" => Ok("https://github.com/DiscoverBox"),
         "repository" => Ok("https://github.com/DiscoverBox/gitboost"),
+        "mirrorhub" => Ok("https://github.com/mihsian77/MirrorHub"),
         _ => Err(CommandError::from("未知的项目链接")),
     }
 }
@@ -755,7 +756,7 @@ mod tests {
     }
 
     #[test]
-    fn project_links_are_fixed_to_the_author_and_repository() {
+    fn project_links_are_limited_to_known_targets() {
         assert_eq!(
             project_link("author").unwrap(),
             "https://github.com/DiscoverBox"
@@ -763,6 +764,10 @@ mod tests {
         assert_eq!(
             project_link("repository").unwrap(),
             "https://github.com/DiscoverBox/gitboost"
+        );
+        assert_eq!(
+            project_link("mirrorhub").unwrap(),
+            "https://github.com/mihsian77/MirrorHub"
         );
         assert!(project_link("other").is_err());
     }

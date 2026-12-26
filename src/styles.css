@@ -197,7 +197,14 @@ code { font-family: var(--font-mono); font-size: 0.88em; }
 .node-settings-note { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 9px 2px 0; color: var(--muted); font-size: var(--text-label); line-height: 1.5; }
 .node-settings-note .button { flex: none; font-size: var(--text-meta); }
 .switch { position: relative; width: 35px; height: 20px; padding: 0; border: 1px solid #9dbcd1; border-radius: 999px; background: #c5dcea; cursor: pointer; transition: background 120ms ease; }.switch span { position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: white; box-shadow: 0 2px 4px rgb(28 77 110 / 20%); transition: transform 120ms ease; }.switch--on { border-color: var(--accent); background: var(--accent); }.switch--on span { transform: translateX(15px); }
-.maintenance-actions { display: flex; gap: 8px; }.about-line { display: flex; justify-content: space-between; margin-top: 34px; padding-top: 12px; border-top: 1px solid color-mix(in srgb, var(--rule), transparent 25%); color: var(--muted); font-size: var(--text-meta); }
+.maintenance-actions { display: flex; gap: 8px; }
+.about-line { display: flex; align-items: baseline; justify-content: space-between; margin-top: 34px; padding-top: 12px; border-top: 1px solid color-mix(in srgb, var(--rule), transparent 25%); color: var(--muted); font-size: var(--text-meta); }
+.about-line button, .license-source button { padding: 2px 0; border: 0; background: transparent; color: var(--accent-strong); cursor: pointer; }
+.about-line button:hover, .license-source button:hover { text-decoration: underline; }
+.license-source { margin: 0; padding: 14px 18px 0; font-size: var(--text-body-small); }
+.license-source svg { width: 1em; height: 1em; margin-left: 2px; vertical-align: -0.12em; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.modal:has(.license-text) { width: min(640px, 100%); }
+.license-text { margin: 0; max-height: calc(100vh - 160px); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: var(--text-body-small)/1.6 var(--font-mono); }
 
 .modal-backdrop { position: fixed; z-index: 100; inset: 0; display: grid; place-items: center; padding: 30px; background: rgb(35 73 101 / 22%); backdrop-filter: blur(2px); }
 .modal { width: min(520px, 100%); overflow: hidden; border: 0; border-radius: 14px; background: white; box-shadow: 0 24px 72px rgb(25 78 116 / 24%); animation: modal-in 130ms ease-out; }.modal > header { display: flex; align-items: center; justify-content: space-between; padding: 15px 18px; border-bottom: 1px solid var(--rule); }.modal h2 { margin: 0; font-size: 14px; }.close-button { width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font-size: 18px; line-height: 1; cursor: pointer; }.close-button:hover { background: var(--accent-soft); }
