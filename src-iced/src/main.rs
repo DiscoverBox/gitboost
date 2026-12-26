@@ -1,0 +1,681 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod services;
+#[cfg(test)]
+mod tests;
+#[cfg(any(windows, target_os = "macos"))]
+mod tray;
+mod ui;
+use gitboost_iced::desktop::{self, Desktop};
+use services::Services;
+
+use gitboost_iced::{core::AppCore, downloads, models::*};
+use iced::{futures::SinkExt, keyboard, window, Element, Font, Size, Subscription, Task, Theme};
+use std::{path::Path, sync::Arc, time::Duration};
+
+const ICON: &[u8] = include_bytes!("../../src-tauri/icons/128x128.png");
+#[cfg(target_os = "macos")]
+const FONT: Font = Font::with_name("PingFang SC");
+#[cfg(windows)]
+const FONT: Font = Font::with_name("Microsoft YaHei UI");
+#[cfg(not(any(windows, target_os = "macos")))]
+const FONT: Font = Font::with_name("Noto Sans CJK SC");
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let system_git = std::env::args_os().any(|arg| arg == "--system-git");
+    let background = std::env::args_os().any(|arg| arg == "--background");
+    let root = dirs::data_dir()
+        .ok_or("无法定位应用数据目录")?
+        .join(if system_git {
+            "pro.gitboost.desktop"
+        } else {
+            "pro.gitboost.iced"
+        });
+    let _profile_lock = desktop::lock_profile(&root)?;
+    // Only the explicitly selected system profile shares Git and the Tauri data directory.
+    if !system_git {
+        std::env::set_var("GIT_CONFIG_GLOBAL", root.join("global.gitconfig"));
+        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+    }
+    let core = Arc::new(AppCore::new(root)?);
+    iced::daemon(
+        move || {
+            let (sender, events) = iced::futures::channel::mpsc::unbounded();
+            let services = Services::new(core.clone(), system_git, sender);
+            let mut app = App::new(services);
+            let open = if background {
+                Task::done(Message::Opened)
+            } else {
+                app.show()
+            };
+            let load = app.run(Job::Startup);
+            (
+                app,
+                Task::batch([open, load, Task::run(events, |event| event)]),
+            )
+        },
+        App::update,
+        App::view,
+    )
+    .title(|app: &App, _| {
+        String::from(if app.services.system_git {
+            "GitBoost · Iced（系统 Git）"
+        } else {
+            "GitBoost · Iced（独立配置）"
+        })
+    })
+    .theme(|_: &App, _| Theme::Light)
+    .default_font(FONT)
+    .subscription(App::subscription)
+    .run()?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Overview,
+    Routes,
+    Download,
+    Usage,
+    Diagnostics,
+    Settings,
+}
+
+#[derive(Debug, Clone)]
+enum Dialog {
+    Consent,
+    Conflict(String),
+    Import,
+    Edit(String),
+}
+
+#[derive(Debug, Clone)]
+enum Job {
+    Startup,
+    Load,
+    ReadLog,
+    Mcp(bool),
+    #[cfg(any(windows, target_os = "macos"))]
+    Login(bool),
+    Acceleration(bool),
+    Consent,
+    ReplaceTrace,
+    Restore,
+    Scope(RouteScope),
+    Add(String),
+    Remove(String),
+    TestAll,
+    CheckPool,
+    Test(String),
+    Refresh,
+    Diagnose(String),
+    Download(String, Vec<String>),
+    Usage(bool),
+    Clear,
+    Save(u32, String),
+    Import(String),
+    Export,
+    Rename(String, String),
+    EnableNode(String, bool),
+    DeleteNode(String),
+    Link(&'static str),
+}
+
+#[derive(Debug, Clone)]
+enum ResultData {
+    Snapshot(AppSnapshot),
+    Conflict(String),
+    Report(DiagnosticReport),
+    Download(DownloadAttempt),
+    Note(String),
+}
+
+impl Job {
+    fn execute(
+        &self,
+        services: &Services,
+        progress: impl Fn(usize, usize) + Sync,
+    ) -> Result<ResultData, String> {
+        let core = &services.core;
+        let snapshot = match self {
+            Self::Startup => services.start()?,
+            Self::ReadLog => return Ok(ResultData::Note(String::new())),
+            Self::Mcp(enabled) => services.toggle_mcp(*enabled)?,
+            #[cfg(any(windows, target_os = "macos"))]
+            Self::Login(enabled) => {
+                services.toggle_autostart(*enabled)?;
+                return Ok(ResultData::Note("登录启动项已更新".into()));
+            }
+            Self::Load => core.snapshot()?,
+            Self::Consent | Self::Acceleration(true) => {
+                if matches!(self, Self::Consent) {
+                    core.acknowledge_consent()?;
+                }
+                if let Some(target) = core.trace2_target_conflict()? {
+                    return Ok(ResultData::Conflict(target));
+                }
+                core.set_acceleration(true, false)?
+            }
+            Self::Acceleration(false) => core.set_acceleration(false, false)?,
+            Self::ReplaceTrace => core.set_acceleration(true, true)?,
+            Self::Restore => core.restore_git_config()?,
+            Self::Scope(scope) => core.set_route_scope(*scope)?,
+            Self::Add(url) => core.add_route(url)?,
+            Self::Remove(id) => core.delete_route(id)?,
+            Self::TestAll => {
+                core.test_all_nodes_or_join_with_progress(progress)?;
+                core.snapshot()?
+            }
+            Self::CheckPool => {
+                core.test_background_nodes_with_progress(progress)?;
+                core.snapshot()?
+            }
+            Self::Test(id) => {
+                core.test_node(id)?;
+                core.snapshot()?
+            }
+            Self::Refresh => {
+                let changed = core.refresh_system_nodes()?;
+                return Ok(ResultData::Note(
+                    if changed {
+                        "系统线路已更新"
+                    } else {
+                        "系统线路已是最新"
+                    }
+                    .into(),
+                ));
+            }
+            Self::Diagnose(path) => {
+                let path = path.trim();
+                return core
+                    .diagnostics((!path.is_empty()).then(|| Path::new(path)))
+                    .map(ResultData::Report);
+            }
+            Self::Download(url, excluded) => {
+                let (targets, more) = core.prepare_download_batch(url, excluded)?;
+                return downloads::open_batch(targets, more).map(ResultData::Download);
+            }
+            Self::Usage(enabled) => core.set_usage_logging(*enabled)?,
+            Self::Clear => core.clear_logs()?,
+            Self::Save(minutes, level) => core.update_settings(*minutes, level)?,
+            Self::Import(input) => {
+                let result = core.import_nodes(input)?;
+                let stats = format!(
+                    "新增 {} 个，重复 {} 个，失败 {} 个",
+                    result.imported,
+                    result.duplicates,
+                    result.rejected.len()
+                );
+                if let Some(failure) = result.rejected.first() {
+                    return Err(format!("{stats}。{}", failure.reason));
+                }
+                return Ok(ResultData::Note(stats));
+            }
+            Self::Rename(id, name) => core.rename_node(id, name)?,
+            Self::EnableNode(id, enabled) => core.set_node_enabled(id, *enabled)?,
+            Self::DeleteNode(id) => core.delete_node(id)?,
+            Self::Export => {
+                let dir = dirs::download_dir().ok_or("无法定位下载目录")?;
+                let file = dir.join(format!("GitBoost-{}.json", uuid::Uuid::new_v4()));
+                core.export_nodes(&file)?;
+                return Ok(ResultData::Note(format!("已导出到 {}", file.display())));
+            }
+            Self::Link(url) => {
+                downloads::open_in_browser(url)?;
+                return Ok(ResultData::Note(String::new()));
+            }
+        };
+        Ok(ResultData::Snapshot(snapshot))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Completion {
+    result: Result<ResultData, String>,
+    snapshot: Option<AppSnapshot>,
+    usage: Result<UsageLogSnapshot, String>,
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    External(Box<AppSnapshot>),
+    UsageChanged,
+    Error(String),
+    Exit,
+    Opened,
+    Closed(window::Id),
+    #[cfg(any(windows, target_os = "macos"))]
+    Tray(tray::Event),
+    Go(Page),
+    Run(Job),
+    Progress(usize, usize),
+    Finished(Box<Completion>),
+    Route(String),
+    Search(String),
+    Url(String),
+    Path(String),
+    Minutes(u32),
+    Level(&'static str),
+    Dialog(Dialog),
+    Input(String),
+    Cancel,
+    Copy(String),
+    Dismiss,
+    Expire(u64),
+}
+
+struct App {
+    services: Services,
+    #[cfg(any(windows, target_os = "macos"))]
+    login: Result<bool, String>,
+    reload_pending: bool,
+    window: Option<window::Id>,
+    #[cfg(any(windows, target_os = "macos"))]
+    tray: Option<tray::Tray>,
+    page: Page,
+    snapshot: Option<AppSnapshot>,
+    busy: Option<Job>,
+    progress: Option<(usize, usize)>,
+    dialog: Option<Dialog>,
+    input: String,
+    notice: Option<(String, bool)>,
+    revision: u64,
+    route: String,
+    filter: String,
+    url: String,
+    attempted: Vec<String>,
+    download: Option<DownloadAttempt>,
+    path: String,
+    report: Option<DiagnosticReport>,
+    usage: Option<UsageLogSnapshot>,
+    minutes: u32,
+    level: &'static str,
+}
+
+impl App {
+    fn new(services: Services) -> Self {
+        Self {
+            #[cfg(any(windows, target_os = "macos"))]
+            login: services.autostart(),
+            services,
+            reload_pending: false,
+            window: None,
+            page: Page::Overview,
+            snapshot: None,
+            busy: None,
+            progress: None,
+            #[cfg(any(windows, target_os = "macos"))]
+            tray: None,
+            dialog: None,
+            input: String::new(),
+            notice: None,
+            revision: 0,
+            route: String::new(),
+            filter: String::new(),
+            url: String::new(),
+            attempted: vec![],
+            download: None,
+            path: String::new(),
+            report: None,
+            usage: None,
+            minutes: DEFAULT_HEALTH_CHECK_MINUTES,
+            level: "info",
+        }
+    }
+
+    fn show(&mut self) -> Task<Message> {
+        if let Some(id) = self.window {
+            return window::minimize(id, false).chain(window::gain_focus(id));
+        }
+        let (id, open) = window::open(window::Settings {
+            size: Size::new(1100., 760.),
+            min_size: Some(Size::new(920., 640.)),
+            position: window::Position::Centered,
+            icon: image::load_from_memory(ICON).ok().and_then(|i| {
+                window::icon::from_rgba(i.to_rgba8().into_raw(), i.width(), i.height()).ok()
+            }),
+            #[cfg(target_os = "macos")]
+            platform_specific: window::settings::PlatformSpecific {
+                title_hidden: true,
+                titlebar_transparent: true,
+                fullsize_content_view: true,
+            },
+            ..Default::default()
+        });
+        self.window = Some(id);
+        open.map(|_| Message::Opened)
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let mut subs = vec![
+            window::close_events().map(Message::Closed),
+            keyboard::listen().filter_map(|key| match key {
+                keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                    ..
+                } => Some(Message::Cancel),
+                _ => None,
+            }),
+        ];
+        if let Some(s) = &self.snapshot {
+            let mins = s.settings.health_check_minutes;
+            if mins > 0 {
+                subs.push(
+                    iced::time::every(Duration::from_secs(u64::from(mins) * 60))
+                        .map(|_| Message::Run(Job::CheckPool)),
+                );
+            }
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        subs.push(Subscription::run(tray::events).map(Message::Tray));
+        Subscription::batch(subs)
+    }
+
+    fn run(&mut self, job: Job) -> Task<Message> {
+        if self.busy.is_some() || (self.dialog.is_some() && matches!(job, Job::CheckPool)) {
+            return Task::none();
+        }
+        if matches!(job, Job::Acceleration(true))
+            && self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.settings.consent_acknowledged_at.is_none())
+        {
+            self.dialog = Some(Dialog::Consent);
+            return Task::none();
+        }
+        if matches!(job, Job::Consent | Job::ReplaceTrace | Job::Restore) {
+            self.dialog = None;
+        }
+        if matches!(&job, Job::Download(_, excluded) if excluded.is_empty()) {
+            self.attempted.clear();
+            self.download = None;
+        }
+        if !matches!(job, Job::Load | Job::ReadLog | Job::CheckPool) {
+            self.notice = None;
+        }
+        self.busy = Some(job.clone());
+        let services = self.services.clone();
+        // Git, disk and blocking HTTP operations must never run on the window thread.
+        let stream = iced::stream::channel(32, async move |mut tx| {
+            let progress = tx.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let core = &services.core;
+                let result = job.execute(&services, |n, total| {
+                    let _ = progress.clone().try_send(Message::Progress(n, total));
+                });
+                // Refresh after partial mutations too (e.g. some imported nodes were rejected).
+                let snapshot = if result.is_err() || matches!(job, Job::Refresh | Job::Import(_)) {
+                    core.snapshot().ok()
+                } else {
+                    None
+                };
+                Completion {
+                    result,
+                    snapshot,
+                    usage: core.usage_log(),
+                }
+            })
+            .await
+            .unwrap_or_else(|e| Completion {
+                result: Err(format!("后台任务失败：{e}")),
+                snapshot: None,
+                usage: Err(e.to_string()),
+            });
+            let _ = tx.send(Message::Finished(Box::new(result))).await;
+        });
+        Task::run(stream, |message| message)
+    }
+
+    fn notify(&mut self, text: impl Into<String>, error: bool) -> Task<Message> {
+        self.revision += 1;
+        let revision = self.revision;
+        self.notice = Some((text.into(), error));
+        if error {
+            Task::none()
+        } else {
+            Task::perform(
+                async { tokio::time::sleep(Duration::from_secs(4)).await },
+                move |_| Message::Expire(revision),
+            )
+        }
+    }
+
+    fn apply_snapshot(&mut self, s: AppSnapshot) {
+        if self.snapshot.is_none() {
+            self.minutes = s.settings.health_check_minutes;
+            self.level = match s.settings.log_level.as_str() {
+                "debug" => "debug",
+                "error" => "error",
+                _ => "info",
+            };
+        }
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(tray) = &self.tray {
+            tray.refresh(&s);
+        }
+        self.snapshot = Some(s);
+    }
+
+    fn finish(&mut self, completion: Completion) -> Task<Message> {
+        self.progress = None;
+        let job = self.busy.take();
+        #[cfg(any(windows, target_os = "macos"))]
+        if matches!(job, Some(Job::Login(_))) {
+            self.login = self.services.autostart();
+        }
+        if let Some(s) = completion.snapshot {
+            self.apply_snapshot(s)
+        }
+        let log_error = match completion.usage {
+            Ok(log) => {
+                self.usage = Some(log);
+                None
+            }
+            Err(error) => Some(error),
+        };
+        let note = match completion.result {
+            Err(e) => return self.notify(e, true),
+            Ok(ResultData::Conflict(target)) => {
+                self.dialog = Some(Dialog::Conflict(target));
+                return Task::none();
+            }
+            Ok(ResultData::Report(r)) => {
+                self.report = Some(r);
+                String::new()
+            }
+            Ok(ResultData::Download(d)) => {
+                self.attempted.extend(d.attempted_node_ids.iter().cloned());
+                let failure = d
+                    .failure
+                    .as_ref()
+                    .map(|f| format!("{}\n{}", f.message, f.detail));
+                let msg = format!("已通过 {} 在浏览器中打开地址", d.target.node_name);
+                self.download = Some(d);
+                if let Some(e) = failure {
+                    return self.notify(e, true);
+                }
+                msg
+            }
+            Ok(ResultData::Note(msg)) => msg,
+            Ok(ResultData::Snapshot(s)) => {
+                self.apply_snapshot(s);
+                match job {
+                    Some(Job::Load | Job::Startup | Job::CheckPool) => "",
+                    Some(Job::Add(_)) => {
+                        self.route.clear();
+                        self.filter.clear();
+                        "已加入清单"
+                    }
+                    Some(Job::TestAll | Job::Test(_)) => "线路检测完成",
+                    Some(Job::Save(..)) => "设置已保存",
+                    Some(Job::Restore) => "已恢复为直连",
+                    Some(Job::Mcp(true)) => "MCP 服务已开启",
+                    Some(Job::Mcp(false)) => "MCP 服务已关闭",
+                    Some(Job::Clear) => "本地日志已清理",
+                    _ if self.services.system_git => "系统配置已更新",
+                    _ => "已更新独立配置",
+                }
+                .into()
+            }
+        };
+        if matches!(
+            job,
+            Some(Job::Rename(..) | Job::DeleteNode(_) | Job::Import(_))
+        ) {
+            self.dialog = None;
+        }
+        if let Some(e) = log_error {
+            return self.notify(e, true);
+        }
+        if !note.is_empty() {
+            return self.notify(note, false);
+        }
+        Task::none()
+    }
+
+    fn quit(&self) -> Task<Message> {
+        let services = self.services.clone();
+        Task::perform(async move { services.server().stop().await }, |_| {
+            Message::Exit
+        })
+    }
+
+    fn update(&mut self, msg: Message) -> Task<Message> {
+        match msg {
+            Message::Exit => return iced::exit(),
+            Message::Error(error) => return self.notify(error, true),
+            Message::External(snapshot) => {
+                if self.busy.is_some() {
+                    self.reload_pending = true;
+                } else {
+                    self.apply_snapshot(*snapshot);
+                }
+            }
+            Message::UsageChanged => {
+                if self.window.is_some() && self.page == Page::Usage {
+                    if self.busy.is_some() {
+                        self.reload_pending = true;
+                    } else {
+                        return self.run(Job::ReadLog);
+                    }
+                }
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            Message::Opened => {}
+            #[cfg(any(windows, target_os = "macos"))]
+            Message::Opened => {
+                if self.tray.is_none() {
+                    match tray::Tray::new(self.services.system_git) {
+                        Ok(t) => {
+                            if let Some(s) = &self.snapshot {
+                                t.refresh(s);
+                            }
+                            self.tray = Some(t)
+                        }
+                        Err(e) => {
+                            return Task::batch([
+                                self.show(),
+                                self.notify(format!("托盘不可用：{e}"), true),
+                            ])
+                        }
+                    }
+                }
+            }
+            Message::Closed(id) if Some(id) == self.window => {
+                self.window = None;
+                #[cfg(any(windows, target_os = "macos"))]
+                if self.tray.is_some() {
+                    return Task::none();
+                }
+                return self.quit();
+            }
+            Message::Closed(_) => {}
+            #[cfg(any(windows, target_os = "macos"))]
+            Message::Tray(event) => match event {
+                tray::Event::Show => return self.show(),
+                tray::Event::Quit => return self.quit(),
+                tray::Event::Test => return self.run(Job::TestAll),
+                tray::Event::Toggle => {
+                    let Some(s) = &self.snapshot else {
+                        return self.show();
+                    };
+                    let enable = !s.settings.acceleration_enabled;
+                    return Task::batch([self.show(), self.run(Job::Acceleration(enable))]);
+                }
+            },
+            Message::Go(page) => {
+                self.page = page;
+                let scroll = iced::widget::operation::snap_to(
+                    "content",
+                    iced::widget::scrollable::RelativeOffset::START,
+                );
+                return if page == Page::Usage {
+                    Task::batch([scroll, self.run(Job::ReadLog)])
+                } else {
+                    scroll
+                };
+            }
+            Message::Run(job) => return self.run(job),
+            Message::Progress(n, total) => self.progress = Some((n, total)),
+            Message::Finished(result) => {
+                let finish = self.finish(*result);
+                if std::mem::take(&mut self.reload_pending) {
+                    return Task::batch([finish, self.run(Job::Load)]);
+                }
+                return finish;
+            }
+            Message::Route(value) => {
+                if !matches!(self.busy, Some(Job::Add(_))) {
+                    self.route = value
+                }
+            }
+            Message::Search(value) => self.filter = value,
+            Message::Url(value) => {
+                if !matches!(self.busy, Some(Job::Download(..))) {
+                    self.url = value;
+                    self.attempted.clear();
+                    self.download = None
+                }
+            }
+            Message::Path(value) => {
+                if !matches!(self.busy, Some(Job::Diagnose(_))) {
+                    self.path = value;
+                    self.report = None
+                }
+            }
+            Message::Minutes(value) => self.minutes = value,
+            Message::Level(value) => self.level = value,
+            Message::Dialog(d) => {
+                self.input = match &d {
+                    Dialog::Edit(id) => self
+                        .snapshot
+                        .as_ref()
+                        .and_then(|s| s.nodes.iter().find(|n| &n.node.id == id))
+                        .map(|n| n.node.name.clone())
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                self.dialog = Some(d);
+            }
+            Message::Input(value) => {
+                if self.busy.is_none() {
+                    self.input = value
+                }
+            }
+            Message::Cancel => {
+                self.dialog = None;
+                self.notice = None
+            }
+            Message::Copy(value) => return iced::clipboard::write(value),
+            Message::Dismiss => self.notice = None,
+            Message::Expire(n) if self.revision == n => self.notice = None,
+            Message::Expire(_) => {}
+        }
+        Task::none()
+    }
+
+    fn view(&self, _: window::Id) -> Element<'_, Message> {
+        self.content()
+    }
+}

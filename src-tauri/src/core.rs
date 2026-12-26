@@ -8,7 +8,6 @@ use crate::{
         append_log, append_usage_event, atomic_write, atomic_write_json, backup_file, clear_logs,
         ensure_dir, load_json, load_or_rebuild_json, load_usage_events,
     },
-    usage::CompletedTrace,
 };
 use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -113,7 +112,7 @@ impl AppCore {
             gitconfig: root.join("gitboost.gitconfig"),
             backups: root.join("backups"),
             logs: root.join("logs"),
-            trace_socket: root.join("trace2.sock"),
+            trace_socket: root.join(crate::usage::TRACE_SOCKET),
             root,
         };
         ensure_dir(&paths.root)?;

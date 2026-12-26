@@ -1,0 +1,37 @@
+[package]
+name = "gitboost-iced"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "tokio", "x11", "wayland", "image-without-codecs", "advanced-shaping"] }
+image = { version = "0.25", default-features = false, features = ["png", "webp"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "sync", "macros"] }
+dirs = "6"
+axum = "0.8"
+rmcp = { version = "3.1.4", default-features = false, features = ["server", "macros", "transport-streamable-http-server"] }
+socket2 = "0.6"
+tokio-util = "0.7"
+
+# Same modules and dependency requirements as the Tauri application.
+aes-gcm = "0.10"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+parking_lot = "0.12"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "native-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+wait-timeout = "0.2"
+
+[dev-dependencies]
+pretty_assertions = "1"
+iced_runtime = "0.14"
+rmcp = { version = "3.1.4", default-features = false, features = ["client", "transport-streamable-http-client-reqwest"] }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+tray-icon = "0.24.2"
+auto-launch = "0.5"

@@ -234,6 +234,16 @@ pub enum UsageRoute {
     Other,
 }
 
+#[derive(Debug)]
+pub struct CompletedTrace {
+    pub occurred_at: DateTime<Utc>,
+    pub command: String,
+    pub original_url: Option<String>,
+    pub effective_url: String,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageEvent {

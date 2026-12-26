@@ -1,4 +1,4 @@
-use crate::core::AppCore;
+use crate::desktop::Desktop;
 use rmcp::{
     handler::server::wrapper::Parameters,
     model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerInfo},
@@ -10,12 +10,8 @@ use rmcp::{
 };
 use serde::Deserialize;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tauri::{Emitter, Manager, Runtime};
 use tokio::sync::{oneshot, Mutex};
 use tokio_util::sync::CancellationToken;
-
-pub const MCP_ENDPOINT: &str = "http://127.0.0.1:38476/mcp";
-const MCP_BIND_ADDRESS: &str = "127.0.0.1:38476";
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -25,14 +21,14 @@ struct AddRepositoryRequest {
 }
 
 #[derive(Clone)]
-struct GitBoostMcp<R: Runtime> {
-    app: tauri::AppHandle<R>,
+struct GitBoostMcp<R: Desktop> {
+    app: R,
     server_cancellation: CancellationToken,
 }
 
 #[tool_router]
-impl<R: Runtime> GitBoostMcp<R> {
-    fn new(app: tauri::AppHandle<R>, server_cancellation: CancellationToken) -> Self {
+impl<R: Desktop> GitBoostMcp<R> {
+    fn new(app: R, server_cancellation: CancellationToken) -> Self {
         Self {
             app,
             server_cancellation,
@@ -50,10 +46,8 @@ impl<R: Runtime> GitBoostMcp<R> {
     ) -> Result<CallToolResult, McpError> {
         let app = self.app.clone();
         let repository_url = request.repository_url.clone();
-        let validation = tauri::async_runtime::spawn_blocking(move || {
-            app.state::<AppCore>().validate_route(&repository_url)
-        })
-        .await;
+        let validation =
+            tokio::task::spawn_blocking(move || app.core().validate_route(&repository_url)).await;
         let repository = match validation {
             Ok(Ok(repository)) => repository,
             Ok(Err(error)) => {
@@ -73,13 +67,11 @@ impl<R: Runtime> GitBoostMcp<R> {
 
         let app = self.app.clone();
         let repository_to_add = repository.clone();
-        let result = tauri::async_runtime::spawn_blocking(move || {
-            app.state::<AppCore>().add_route(&repository_to_add)
-        })
-        .await;
+        let result =
+            tokio::task::spawn_blocking(move || app.core().add_route(&repository_to_add)).await;
         match result {
             Ok(Ok(snapshot)) => {
-                let _ = self.app.emit("snapshot-updated", &snapshot);
+                self.app.snapshot_updated(snapshot);
                 Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                     "已加入 GitBoost 加速清单：{repository}"
                 ))]))
@@ -93,7 +85,7 @@ impl<R: Runtime> GitBoostMcp<R> {
 }
 
 #[tool_handler]
-impl<R: Runtime> ServerHandler for GitBoostMcp<R> {
+impl<R: Desktop> ServerHandler for GitBoostMcp<R> {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::from_build_env())
@@ -119,20 +111,21 @@ pub struct McpServer {
 }
 
 impl McpServer {
-    pub async fn start<R: Runtime>(&self, app: tauri::AppHandle<R>) -> Result<(), String> {
+    pub async fn start<R: Desktop>(&self, app: R) -> Result<(), String> {
         let active = self.active.lock().await;
         if active.is_some() {
             return Ok(());
         }
-        let listener = tokio::net::TcpListener::bind(MCP_BIND_ADDRESS)
+        let port = app.mcp_port();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
-            .map_err(|error| format!("无法监听 {MCP_ENDPOINT}：{error}"))?;
+            .map_err(|error| format!("无法监听 http://127.0.0.1:{port}/mcp：{error}"))?;
         self.start_with_listener(app, listener, active).await
     }
 
-    async fn start_with_listener<R: Runtime>(
+    async fn start_with_listener<R: Desktop>(
         &self,
-        app: tauri::AppHandle<R>,
+        app: R,
         listener: tokio::net::TcpListener,
         mut active: tokio::sync::MutexGuard<'_, Option<ActiveServer>>,
     ) -> Result<(), String> {
@@ -142,6 +135,7 @@ impl McpServer {
         let (stopped_sender, stopped) = oneshot::channel();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let service_app = app.clone();
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let service = StreamableHttpService::new(
             move || {
                 Ok(GitBoostMcp::new(
@@ -151,7 +145,10 @@ impl McpServer {
             },
             LocalSessionManager::default().into(),
             StreamableHttpServerConfig::default()
-                .with_allowed_origins(["http://127.0.0.1:38476", "http://localhost:38476"])
+                .with_allowed_origins([
+                    format!("http://127.0.0.1:{port}"),
+                    format!("http://localhost:{port}"),
+                ])
                 .with_cancellation_token(service_cancellation),
         );
         let router = axum::Router::new().nest_service("/mcp", service);
@@ -162,19 +159,19 @@ impl McpServer {
         });
         drop(active);
 
-        tauri::async_runtime::spawn(async move {
+        tokio::spawn(async move {
             let result = tokio::select! {
                 result = axum::serve(listener, router) => result,
                 _ = cancellation.cancelled_owned() => Ok(()),
             };
-            let server = app.state::<McpServer>();
+            let server = app.server();
             if server.clear_if_active(id).await {
-                let _ = app.state::<AppCore>().set_mcp_enabled(false);
-                if let Ok(snapshot) = app.state::<AppCore>().snapshot() {
-                    let _ = app.emit("snapshot-updated", snapshot);
+                let _ = app.core().set_mcp_enabled(false);
+                if let Ok(snapshot) = app.core().snapshot() {
+                    app.snapshot_updated(snapshot);
                 }
                 if let Err(error) = result {
-                    let _ = app.emit("operation-error", format!("MCP 服务异常停止：{error}"));
+                    app.error(format!("MCP 服务异常停止：{error}"));
                 }
             }
             let _ = stopped_sender.send(());
@@ -201,21 +198,20 @@ impl McpServer {
     }
 }
 
-pub fn start_enabled_server(app: tauri::AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        if let Err(error) = app.state::<McpServer>().start(app.clone()).await {
-            let _ = app.state::<AppCore>().set_mcp_enabled(false);
-            if let Ok(snapshot) = app.state::<AppCore>().snapshot() {
-                let _ = app.emit("snapshot-updated", snapshot);
-            }
-            let _ = app.emit("operation-error", format!("MCP 服务启动失败：{error}"));
+pub async fn start_enabled_server(app: impl Desktop) {
+    if let Err(error) = app.server().start(app.clone()).await {
+        let _ = app.core().set_mcp_enabled(false);
+        if let Ok(snapshot) = app.core().snapshot() {
+            app.snapshot_updated(snapshot);
         }
-    });
+        app.error(format!("MCP 服务启动失败：{error}"));
+    }
 }
 
 #[cfg(all(test, not(target_os = "windows")))]
 mod tests {
     use super::*;
+    use crate::{core::AppCore, desktop::tests::TestDesktop};
     use rmcp::{
         model::{CallToolRequest, CallToolRequestParams, ClientInfo, ClientRequest},
         service::PeerRequestOptions,
@@ -226,6 +222,14 @@ mod tests {
         ServiceExt,
     };
     use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+
+    fn block_on(future: impl std::future::Future<Output = ()>) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
 
     fn rerun_with_isolated_git(test_name: &str, marker: &str) -> bool {
         if std::env::var_os(marker).is_some() {
@@ -241,16 +245,14 @@ mod tests {
         true
     }
 
-    async fn start_test_server(core: AppCore) -> (tauri::App<tauri::test::MockRuntime>, String) {
-        let app = tauri::test::mock_app();
-        app.manage(core);
-        app.manage(McpServer::default());
+    async fn start_test_server(core: AppCore) -> (TestDesktop, String) {
+        let app = TestDesktop(core.into(), Default::default());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = app.state::<McpServer>();
+        let server = app.server();
         let active = server.active.lock().await;
         server
-            .start_with_listener(app.handle().clone(), listener, active)
+            .start_with_listener(app.clone(), listener, active)
             .await
             .unwrap();
         (app, format!("http://{address}/mcp"))
@@ -267,7 +269,7 @@ mod tests {
 
     #[test]
     fn streamable_http_lists_and_calls_the_real_tool_without_saving_on_failure() {
-        tauri::async_runtime::block_on(async {
+        block_on(async {
             let directory = tempfile::tempdir().unwrap();
             let core = AppCore::new(directory.path().to_path_buf()).unwrap();
             let (app, endpoint) = start_test_server(core).await;
@@ -300,27 +302,25 @@ mod tests {
                 .unwrap();
 
             assert_eq!(result.is_error, Some(true));
-            assert!(app.state::<AppCore>().snapshot().unwrap().routes.is_empty());
+            assert!(app.core().snapshot().unwrap().routes.is_empty());
 
             client.cancel().await.unwrap();
-            app.state::<McpServer>().stop().await;
+            app.server().stop().await;
         });
     }
 
     #[test]
     fn stop_waits_until_the_listener_is_released() {
-        tauri::async_runtime::block_on(async {
+        block_on(async {
             let directory = tempfile::tempdir().unwrap();
             let core = AppCore::new(directory.path().to_path_buf()).unwrap();
-            let app = tauri::test::mock_app();
-            app.manage(core);
-            app.manage(McpServer::default());
+            let app = TestDesktop(core.into(), Default::default());
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
-            let server = app.state::<McpServer>();
+            let server = app.server();
             let active = server.active.lock().await;
             server
-                .start_with_listener(app.handle().clone(), listener, active)
+                .start_with_listener(app.clone(), listener, active)
                 .await
                 .unwrap();
 
@@ -341,7 +341,7 @@ mod tests {
             return;
         }
 
-        tauri::async_runtime::block_on(async {
+        block_on(async {
             let sandbox = tempfile::tempdir().unwrap();
             let fake_bin = sandbox.path().join("bin");
             fs::create_dir(&fake_bin).unwrap();
@@ -414,7 +414,7 @@ esac
             .expect("repository validation did not finish");
             tokio::time::sleep(Duration::from_millis(100)).await;
 
-            assert!(app.state::<AppCore>().snapshot().unwrap().routes.is_empty());
+            assert!(app.core().snapshot().unwrap().routes.is_empty());
 
             fs::remove_file(&started).unwrap();
             fs::remove_file(&finished).unwrap();
@@ -439,7 +439,7 @@ esac
             })
             .await
             .expect("second repository validation did not start");
-            app.state::<McpServer>().stop().await;
+            app.server().stop().await;
             tokio::time::timeout(Duration::from_secs(4), async {
                 while !finished.exists() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -448,7 +448,7 @@ esac
             .await
             .expect("second repository validation did not finish");
             tokio::time::sleep(Duration::from_millis(100)).await;
-            assert!(app.state::<AppCore>().snapshot().unwrap().routes.is_empty());
+            assert!(app.core().snapshot().unwrap().routes.is_empty());
             let _ = client.cancel().await;
         });
     }
@@ -461,7 +461,7 @@ esac
         core.refresh_system_nodes().unwrap();
         core.test_all_nodes_with_progress(|_, _| {}).unwrap();
 
-        tauri::async_runtime::block_on(async {
+        block_on(async {
             let (app, endpoint) = start_test_server(core).await;
             let client = connect(endpoint).await;
             let arguments = serde_json::from_value(serde_json::json!({
@@ -479,12 +479,12 @@ esac
 
             assert_ne!(result.is_error, Some(true));
             assert_eq!(
-                app.state::<AppCore>().snapshot().unwrap().routes[0].repository_url,
+                app.core().snapshot().unwrap().routes[0].repository_url,
                 "https://github.com/octocat/Hello-World.git"
             );
 
             client.cancel().await.unwrap();
-            app.state::<McpServer>().stop().await;
+            app.server().stop().await;
         });
     }
 }

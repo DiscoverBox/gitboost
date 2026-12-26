@@ -130,6 +130,31 @@ npm ci
 npm run tauri dev
 ```
 
+### 对比 Iced 原型
+
+Tauri 仍是默认开发和发布入口。Iced 0.14 原型使用 tiny-skia 软件渲染，与 Tauri 共用 Rust 业务核心、MCP 服务和 Trace2 监听。运行原型需要 Rust stable 和 Git 2.32 或更高版本，不需要 Node.js 或 WebView。
+
+**并排对比时使用默认的独立配置。** 在仓库根目录运行以下命令。
+
+```bash
+cargo run --release --locked --manifest-path src-iced/Cargo.toml
+```
+
+原型将进程内的 `GIT_CONFIG_GLOBAL` 指向应用数据目录 `pro.gitboost.iced/global.gitconfig`。开启加速和恢复配置都只影响独立配置。可以在“设置”刷新线路并测速，在“路由清单”添加公开仓库，开启加速后到“环境诊断”查看地址解析结果。节点检测和下载会访问网络。
+
+**需要验证终端里的 Git 时，先从托盘彻底退出 Tauri，再启动系统模式。**
+
+```bash
+cargo run --release --locked --manifest-path src-iced/Cargo.toml -- --system-git
+```
+
+系统模式和 Tauri 共用 `pro.gitboost.desktop` 数据目录，启动时会重新应用已有的加速设置。更改线路、清单和 MCP 开关也会影响下次运行的 Tauri。两个版本通过文件锁避免并发写入同一配置。旧版本没有这项保护，请勿同时启动。
+
+- 用 `git ls-remote --get-url https://github.com/OWNER/REPO.git` 检查清单内仓库的实际读取地址。该命令只解析地址，不访问远端。要验证 Trace2，可实际执行一次 `git ls-remote https://github.com/OWNER/REPO.git HEAD`，然后查看“使用日志”。只有使用对应配置的 Git 操作才会被监听。
+- **退出应用后，已注册的系统 Git 规则会保留。** 如需取消接管，在系统模式的“设置 → 数据与恢复”中选择“恢复 Git 配置”。这会移除 GitBoost 的包含项，保留仓库 remote 和其他 Git 设置。
+- MCP 默认关闭，在“设置”中开启。独立模式使用 `http://127.0.0.1:38477/mcp`，系统模式使用 Tauri 的 `http://127.0.0.1:38476/mcp`。
+- macOS 和 Windows 上关闭窗口后保留托盘和定时健康检查。左键打开窗口，右键可测速、切换加速或退出。开启“登录时启动”会用 `--background` 在托盘启动当前模式。Iced 启动项独立于 Tauri，请避免两者同时自启接管系统 Git。移动或删除原型程序前请先关闭其启动项。
+
 ### 测试命令
 
 | 命令 | 用途 |
@@ -137,6 +162,7 @@ npm run tauri dev
 | `npm test` | 前端单元测试 |
 | `npm run test:scripts` | 版本与发布脚本测试 |
 | `cargo test --manifest-path src-tauri/Cargo.toml` | Rust 单元测试 |
+| `cargo test --locked --manifest-path src-iced/Cargo.toml` | 共享核心、Iced 交互与两种窗口尺寸的离屏渲染测试 |
 | `npm run test:ui` | Playwright 桌面界面测试 |
 | `npm run test:integration` | 使用真实系统节点和 `git ls-remote` 的核心链路集成测试，需要网络 |
 | `npm run test:all` | 前端、脚本、Rust 和界面测试；不包含需要网络的集成测试 |

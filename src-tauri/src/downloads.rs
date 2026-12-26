@@ -1,6 +1,6 @@
 use crate::{
     http,
-    models::{DownloadTarget, NodeDefinition},
+    models::{DownloadAttempt, DownloadFailure, DownloadTarget, NodeDefinition},
 };
 use std::{process::Command, sync::mpsc, thread, time::Duration};
 use url::Url;
@@ -114,6 +114,31 @@ fn probe_first_available_with(
     })
 }
 
+pub fn open_batch(
+    targets: Vec<DownloadTarget>,
+    has_remaining: bool,
+) -> Result<DownloadAttempt, String> {
+    let target_count = targets.len();
+    let failed_target = targets.last().cloned().ok_or("下载候选不能为空")?;
+    match probe_first_available(targets) {
+        Ok((target, attempted_node_ids)) => Ok(DownloadAttempt {
+            target: open_target(target)?,
+            has_remaining: has_remaining || attempted_node_ids.len() < target_count,
+            attempted_node_ids,
+            failure: None,
+        }),
+        Err(failure) => Ok(DownloadAttempt {
+            target: failed_target,
+            attempted_node_ids: failure.attempted_node_ids,
+            has_remaining,
+            failure: Some(DownloadFailure {
+                message: format!("无法通过 {} 获取此文件", failure.error.node_name),
+                detail: failure.error.detail,
+            }),
+        }),
+    }
+}
+
 pub fn open_target(target: DownloadTarget) -> Result<DownloadTarget, String> {
     open_in_browser(&target.accelerated_url)?;
     Ok(target)
@@ -142,6 +167,13 @@ fn browser_command(url: &str) -> Command {
 fn browser_command(url: &str) -> Command {
     let mut command = Command::new("rundll32.exe");
     command.args(["url.dll,FileProtocolHandler", url]);
+    command
+}
+
+#[cfg(target_os = "linux")]
+fn browser_command(url: &str) -> Command {
+    let mut command = Command::new("xdg-open");
+    command.arg(url);
     command
 }
 

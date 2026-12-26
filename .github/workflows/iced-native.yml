@@ -1,0 +1,77 @@
+name: Iced and Tauri native comparison
+on:
+  push:
+    branches: [codex/iced-native-compare-461289c]
+    paths:
+      - src-iced/**
+      - src-tauri/**
+      - src/**
+      - .github/workflows/iced-native.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: windows-x64
+            suffix: .exe
+          - os: macos-15
+            target: aarch64-apple-darwin
+            platform: macos-arm64
+            suffix: ''
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            src-iced/target
+            src-tauri/target
+          key: desktop-${{ matrix.platform }}-${{ hashFiles('src-*/Cargo.lock') }}
+          restore-keys: desktop-${{ matrix.platform }}-
+      - name: Build Iced release
+        run: cargo build --locked --release --manifest-path src-iced/Cargo.toml --target ${{ matrix.target }}
+      - name: Build Tauri release
+        run: |
+          npm ci
+          npm run tauri build -- --ci --no-bundle --target ${{ matrix.target }}
+      - name: Prepare native executables
+        shell: bash
+        run: |
+          mkdir native
+          cp src-iced/target/${{ matrix.target }}/release/gitboost-iced${{ matrix.suffix }} native/
+          cp src-tauri/target/${{ matrix.target }}/release/GitBoost${{ matrix.suffix }} native/
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            for binary in native/*; do
+              codesign --force --sign - "$binary"
+              codesign --verify --strict "$binary"
+            done
+          fi
+          echo "$GITHUB_SHA" > native/revision.txt
+          tar -czf "${{ matrix.platform }}.tar.gz" native
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gitboost-${{ matrix.platform }}
+          path: ${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7

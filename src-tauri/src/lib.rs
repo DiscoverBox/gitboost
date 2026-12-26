@@ -1,4 +1,5 @@
 mod core;
+mod desktop;
 mod downloads;
 mod git;
 mod http;
@@ -23,6 +24,22 @@ use tauri::{
 #[cfg(target_os = "macos")]
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_autostart::ManagerExt;
+
+impl<R: Runtime> desktop::Desktop for tauri::AppHandle<R> {
+    fn core(&self) -> &AppCore {
+        self.state::<AppCore>().inner()
+    }
+    fn server(&self) -> &mcp::McpServer {
+        self.state::<mcp::McpServer>().inner()
+    }
+    fn snapshot_updated(&self, snapshot: AppSnapshot) {
+        refresh_tray(self, &snapshot);
+        let _ = self.emit("snapshot-updated", snapshot);
+    }
+    fn error(&self, message: String) {
+        let _ = self.emit("operation-error", message);
+    }
+}
 
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -353,29 +370,10 @@ async fn open_download(
 ) -> CommandResult<DownloadAttempt> {
     let (targets, has_remaining) =
         core.prepare_download_batch(&original_url, &excluded_node_ids)?;
-    tauri::async_runtime::spawn_blocking(move || -> CommandResult<DownloadAttempt> {
-        let target_count = targets.len();
-        let failed_target = targets.last().cloned().expect("下载候选不能为空");
-        match downloads::probe_first_available(targets) {
-            Ok((target, attempted_node_ids)) => Ok(DownloadAttempt {
-                target: downloads::open_target(target)?,
-                has_remaining: has_remaining || attempted_node_ids.len() < target_count,
-                attempted_node_ids,
-                failure: None,
-            }),
-            Err(failure) => Ok(DownloadAttempt {
-                target: failed_target,
-                attempted_node_ids: failure.attempted_node_ids,
-                has_remaining,
-                failure: Some(DownloadFailure {
-                    message: format!("无法通过 {} 获取此文件", failure.error.node_name),
-                    detail: failure.error.detail,
-                }),
-            }),
-        }
-    })
-    .await
-    .map_err(|error| CommandError::detailed("下载任务异常结束", error.to_string()))?
+    tauri::async_runtime::spawn_blocking(move || downloads::open_batch(targets, has_remaining))
+        .await
+        .map_err(|error| CommandError::detailed("下载任务异常结束", error.to_string()))?
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -574,11 +572,14 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .map_err(|error| format!("无法定位应用数据目录：{error}"))?;
+            app.manage(desktop::lock_profile(&data_dir)?);
             let core =
                 AppCore::new(data_dir).map_err(|error| format!("GitBoost 初始化失败：{error}"))?;
             app.manage(core);
             app.manage(mcp::McpServer::default());
-            usage::start_listener(app.handle().clone());
+            if let Err(error) = usage::start_listener(app.handle().clone()) {
+                app.state::<AppCore>().usage_listener_failed(&error);
+            }
             if let Err(error) = app.state::<AppCore>().refresh_registered_configuration() {
                 app.state::<AppCore>().configuration_refresh_failed(&error);
             }
@@ -586,7 +587,7 @@ pub fn run() {
             start_system_node_monitor(app.handle().clone());
             start_health_monitor(app.handle().clone());
             if app.state::<AppCore>().snapshot()?.settings.mcp_enabled {
-                mcp::start_enabled_server(app.handle().clone());
+                tauri::async_runtime::spawn(mcp::start_enabled_server(app.handle().clone()));
             }
             // Existing login items need the new background argument as well.
             if app.autolaunch().is_enabled().unwrap_or(false) {
