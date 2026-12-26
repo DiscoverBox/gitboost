@@ -110,15 +110,25 @@ impl Services {
 
     #[cfg(any(windows, target_os = "macos"))]
     pub fn autostart(&self) -> Result<bool, String> {
-        self.launcher()?
-            .is_enabled()
-            .map_err(|e| format!("无法读取登录启动项：{e}"))
+        match self.launcher()?.is_enabled() {
+            // On a fresh Windows account even the Run key may not exist yet.
+            #[cfg(windows)]
+            Err(auto_launch::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("无法读取登录启动项：{e}")),
+            Ok(enabled) => Ok(enabled),
+        }
     }
 
     #[cfg(any(windows, target_os = "macos"))]
     pub fn toggle_autostart(&self, enabled: bool) -> Result<bool, String> {
         let launcher = self.launcher()?;
         if enabled {
+            // auto-launch opens the parent key without creating it. Only create
+            // it on explicit opt-in, never when reading the switch at startup.
+            #[cfg(windows)]
+            winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+                .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
+                .map_err(|e| format!("无法准备登录启动项：{e}"))?;
             launcher.enable()
         } else {
             launcher.disable()

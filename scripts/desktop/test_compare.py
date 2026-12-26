@@ -1,3 +1,4 @@
+import json
 import unittest
 from unittest.mock import patch
 
@@ -5,6 +6,13 @@ import compare
 
 
 class Measurements(unittest.TestCase):
+    def test_background_launch_starts_with_a_hidden_window_on_both_platforms(self):
+        # Tauri replaces the full window array with the Windows override.
+        for config in ('tauri.conf.json', 'tauri.windows.conf.json'):
+            window = json.loads((compare.ROOT / 'src-tauri' / config).read_text(
+                encoding='utf-8'))['app']['windows'][0]
+            self.assertIs(window.get('visible'), False)
+
     def test_samples_distinguish_root_children_and_possible_webkit_helpers(self):
         class Process:
             def __init__(self, pid):

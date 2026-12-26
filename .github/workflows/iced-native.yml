@@ -7,6 +7,7 @@ on:
       - src-tauri/**
       - src/**
       - .github/workflows/iced-native.yml
+      - scripts/desktop/**
   workflow_dispatch:
 
 permissions:
@@ -74,4 +75,29 @@ jobs:
           name: gitboost-${{ matrix.platform }}
           path: ${{ matrix.platform }}.tar.gz
           if-no-files-found: error
+          retention-days: 7
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install native test tools
+        shell: bash
+        run: |
+          test "$(cat native/revision.txt)" = "$GITHUB_SHA"
+          python -m pip install psutil==7.2.2 Pillow
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            python -m pip install --only-binary=:all: pyobjc-framework-Quartz
+          fi
+      - name: Check tray, login entry and ten open-close cycles
+        run: |
+          python -m unittest discover -s scripts/desktop
+          python -u scripts/desktop/compare.py
+      - name: Keep partial measurements on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.platform }}
+          path: |
+            comparison.json
+            GitBoost*.png
+          if-no-files-found: warn
           retention-days: 7
