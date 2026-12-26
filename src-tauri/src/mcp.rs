@@ -1,4 +1,4 @@
-use crate::core::AppCore;
+use crate::{core::AppCore, models::AppSnapshot};
 use rmcp::{
     handler::server::wrapper::Parameters,
     model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerInfo},
@@ -10,12 +10,13 @@ use rmcp::{
 };
 use serde::Deserialize;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tauri::{Emitter, Manager, Runtime};
+use std::sync::Arc;
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{oneshot, Mutex};
 use tokio_util::sync::CancellationToken;
 
 pub const MCP_ENDPOINT: &str = "http://127.0.0.1:38476/mcp";
-const MCP_BIND_ADDRESS: &str = "127.0.0.1:38476";
+pub const MCP_BIND_ADDRESS: &str = "127.0.0.1:38476";
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -25,20 +26,14 @@ struct AddRepositoryRequest {
 }
 
 #[derive(Clone)]
-struct GitBoostMcp<R: Runtime> {
-    app: tauri::AppHandle<R>,
+struct GitBoostMcp {
+    core: Arc<AppCore>,
+    updates: UnboundedSender<Result<AppSnapshot, String>>,
     server_cancellation: CancellationToken,
 }
 
 #[tool_router]
-impl<R: Runtime> GitBoostMcp<R> {
-    fn new(app: tauri::AppHandle<R>, server_cancellation: CancellationToken) -> Self {
-        Self {
-            app,
-            server_cancellation,
-        }
-    }
-
+impl GitBoostMcp {
     #[tool(
         name = "add_accelerated_repository",
         description = "Add a repository to GitBoost's local acceleration allowlist after validating that it can be read anonymously through a healthy GitBoost mirror. Use only when the user explicitly asks to add or accelerate a specific public GitHub repository. This changes the local GitBoost configuration. Do not call it merely to inspect, explain, clone, or troubleshoot a repository. Accepts owner/repository or a GitHub HTTPS URL; never use it for private, empty, or non-GitHub repositories."
@@ -48,12 +43,10 @@ impl<R: Runtime> GitBoostMcp<R> {
         Parameters(request): Parameters<AddRepositoryRequest>,
         request_cancellation: CancellationToken,
     ) -> Result<CallToolResult, McpError> {
-        let app = self.app.clone();
+        let core = self.core.clone();
         let repository_url = request.repository_url.clone();
-        let validation = tauri::async_runtime::spawn_blocking(move || {
-            app.state::<AppCore>().validate_route(&repository_url)
-        })
-        .await;
+        let validation =
+            tokio::task::spawn_blocking(move || core.validate_route(&repository_url)).await;
         let repository = match validation {
             Ok(Ok(repository)) => repository,
             Ok(Err(error)) => {
@@ -65,21 +58,27 @@ impl<R: Runtime> GitBoostMcp<R> {
                 ))]));
             }
         };
+        self.commit_repository(repository, request_cancellation)
+            .await
+    }
+
+    async fn commit_repository(
+        &self,
+        repository: String,
+        request_cancellation: CancellationToken,
+    ) -> Result<CallToolResult, McpError> {
         if self.server_cancellation.is_cancelled() || request_cancellation.is_cancelled() {
             return Ok(CallToolResult::error(vec![ContentBlock::text(
                 "MCP 调用已取消，仓库未加入加速清单",
             )]));
         }
 
-        let app = self.app.clone();
+        let core = self.core.clone();
         let repository_to_add = repository.clone();
-        let result = tauri::async_runtime::spawn_blocking(move || {
-            app.state::<AppCore>().add_route(&repository_to_add)
-        })
-        .await;
+        let result = tokio::task::spawn_blocking(move || core.add_route(&repository_to_add)).await;
         match result {
             Ok(Ok(snapshot)) => {
-                let _ = self.app.emit("snapshot-updated", &snapshot);
+                let _ = self.updates.send(Ok(snapshot));
                 Ok(CallToolResult::success(vec![ContentBlock::text(format!(
                     "已加入 GitBoost 加速清单：{repository}"
                 ))]))
@@ -93,7 +92,7 @@ impl<R: Runtime> GitBoostMcp<R> {
 }
 
 #[tool_handler]
-impl<R: Runtime> ServerHandler for GitBoostMcp<R> {
+impl ServerHandler for GitBoostMcp {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::from_build_env())
@@ -119,36 +118,32 @@ pub struct McpServer {
 }
 
 impl McpServer {
-    pub async fn start<R: Runtime>(&self, app: tauri::AppHandle<R>) -> Result<(), String> {
-        let active = self.active.lock().await;
+    pub async fn start(
+        self: &Arc<Self>,
+        core: Arc<AppCore>,
+        address: &str,
+        updates: UnboundedSender<Result<AppSnapshot, String>>,
+    ) -> Result<Option<std::net::SocketAddr>, String> {
+        let mut active = self.active.lock().await;
         if active.is_some() {
-            return Ok(());
+            return Ok(None);
         }
-        let listener = tokio::net::TcpListener::bind(MCP_BIND_ADDRESS)
+        let listener = tokio::net::TcpListener::bind(address)
             .await
             .map_err(|error| format!("无法监听 {MCP_ENDPOINT}：{error}"))?;
-        self.start_with_listener(app, listener, active).await
-    }
-
-    async fn start_with_listener<R: Runtime>(
-        &self,
-        app: tauri::AppHandle<R>,
-        listener: tokio::net::TcpListener,
-        mut active: tokio::sync::MutexGuard<'_, Option<ActiveServer>>,
-    ) -> Result<(), String> {
+        let bound = listener.local_addr().map_err(|error| error.to_string())?;
         let cancellation = CancellationToken::new();
         let handler_cancellation = cancellation.child_token();
         let service_cancellation = cancellation.child_token();
         let (stopped_sender, stopped) = oneshot::channel();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let service_app = app.clone();
+        let handler = GitBoostMcp {
+            core: core.clone(),
+            updates: updates.clone(),
+            server_cancellation: handler_cancellation,
+        };
         let service = StreamableHttpService::new(
-            move || {
-                Ok(GitBoostMcp::new(
-                    service_app.clone(),
-                    handler_cancellation.clone(),
-                ))
-            },
+            move || Ok(handler.clone()),
             LocalSessionManager::default().into(),
             StreamableHttpServerConfig::default()
                 .with_allowed_origins(["http://127.0.0.1:38476", "http://localhost:38476"])
@@ -162,24 +157,21 @@ impl McpServer {
         });
         drop(active);
 
-        tauri::async_runtime::spawn(async move {
+        let server = self.clone();
+        tokio::task::spawn(async move {
             let result = tokio::select! {
                 result = axum::serve(listener, router) => result,
                 _ = cancellation.cancelled_owned() => Ok(()),
             };
-            let server = app.state::<McpServer>();
             if server.clear_if_active(id).await {
-                let _ = app.state::<AppCore>().set_mcp_enabled(false);
-                if let Ok(snapshot) = app.state::<AppCore>().snapshot() {
-                    let _ = app.emit("snapshot-updated", snapshot);
-                }
+                let _ = updates.send(core.set_mcp_enabled(false));
                 if let Err(error) = result {
-                    let _ = app.emit("operation-error", format!("MCP 服务异常停止：{error}"));
+                    let _ = updates.send(Err(format!("MCP 服务异常停止：{error}")));
                 }
             }
             let _ = stopped_sender.send(());
         });
-        Ok(())
+        Ok(Some(bound))
     }
 
     pub async fn stop(&self) {
@@ -201,59 +193,33 @@ impl McpServer {
     }
 }
 
-pub fn start_enabled_server(app: tauri::AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        if let Err(error) = app.state::<McpServer>().start(app.clone()).await {
-            let _ = app.state::<AppCore>().set_mcp_enabled(false);
-            if let Ok(snapshot) = app.state::<AppCore>().snapshot() {
-                let _ = app.emit("snapshot-updated", snapshot);
-            }
-            let _ = app.emit("operation-error", format!("MCP 服务启动失败：{error}"));
-        }
-    });
-}
-
-#[cfg(all(test, not(target_os = "windows")))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use rmcp::{
-        model::{CallToolRequest, CallToolRequestParams, ClientInfo, ClientRequest},
-        service::PeerRequestOptions,
+        model::{CallToolRequestParams, ClientInfo},
         transport::{
             streamable_http_client::StreamableHttpClientTransportConfig,
             StreamableHttpClientTransport,
         },
         ServiceExt,
     };
-    use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
 
-    fn rerun_with_isolated_git(test_name: &str, marker: &str) -> bool {
-        if std::env::var_os(marker).is_some() {
-            return false;
-        }
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test_name, "--nocapture"])
-            .env(marker, "1")
-            .env("RUST_TEST_THREADS", "1")
-            .status()
-            .unwrap();
-        assert!(status.success(), "isolated Git test failed: {test_name}");
-        true
-    }
-
-    async fn start_test_server(core: AppCore) -> (tauri::App<tauri::test::MockRuntime>, String) {
-        let app = tauri::test::mock_app();
-        app.manage(core);
-        app.manage(McpServer::default());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = app.state::<McpServer>();
-        let active = server.active.lock().await;
-        server
-            .start_with_listener(app.handle().clone(), listener, active)
+    async fn start_test_server(
+        core: &Arc<AppCore>,
+    ) -> (
+        Arc<McpServer>,
+        String,
+        tokio::sync::mpsc::UnboundedReceiver<Result<AppSnapshot, String>>,
+    ) {
+        let server = Arc::new(McpServer::default());
+        let (updates, rx) = tokio::sync::mpsc::unbounded_channel();
+        let address = server
+            .start(core.clone(), "127.0.0.1:0", updates)
             .await
+            .unwrap()
             .unwrap();
-        (app, format!("http://{address}/mcp"))
+        (server, format!("http://{address}/mcp"), rx)
     }
 
     async fn connect(
@@ -267,224 +233,144 @@ mod tests {
 
     #[test]
     fn streamable_http_lists_and_calls_the_real_tool_without_saving_on_failure() {
-        tauri::async_runtime::block_on(async {
-            let directory = tempfile::tempdir().unwrap();
-            let core = AppCore::new(directory.path().to_path_buf()).unwrap();
-            let (app, endpoint) = start_test_server(core).await;
-            let client = connect(endpoint).await;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let directory = tempfile::tempdir().unwrap();
+                let core = Arc::new(AppCore::new(directory.path().to_path_buf()).unwrap());
+                let (server, endpoint, mut updates) = start_test_server(&core).await;
+                let client = connect(endpoint).await;
 
-            let tools = client.list_tools(None).await.unwrap();
-            assert_eq!(tools.tools.len(), 1);
-            assert_eq!(tools.tools[0].name.as_ref(), "add_accelerated_repository");
-            let description = tools.tools[0].description.as_deref().unwrap();
-            assert!(description.contains("explicitly asks to add or accelerate"));
-            assert!(description.contains("Do not call it merely to inspect"));
-            assert!(description.contains("changes the local GitBoost configuration"));
+                let tools = client.list_tools(None).await.unwrap();
+                assert_eq!(tools.tools.len(), 1);
+                assert_eq!(tools.tools[0].name.as_ref(), "add_accelerated_repository");
+                let description = tools.tools[0].description.as_deref().unwrap();
+                assert!(description.contains("explicitly asks to add or accelerate"));
+                assert!(description.contains("Do not call it merely to inspect"));
+                assert!(description.contains("changes the local GitBoost configuration"));
 
-            let server_info = client.peer_info().unwrap();
-            let instructions = server_info.instructions.as_deref().unwrap();
-            assert!(instructions.contains("只有当用户明确要求"));
-            assert!(instructions.contains("仅查看、分析、克隆、排查或泛泛提及仓库时不要调用"));
-            assert!(instructions.contains("工具会修改本地清单"));
+                let server_info = client.peer_info().unwrap();
+                let instructions = server_info.instructions.as_deref().unwrap();
+                assert!(instructions.contains("只有当用户明确要求"));
+                assert!(instructions.contains("仅查看、分析、克隆、排查或泛泛提及仓库时不要调用"));
+                assert!(instructions.contains("工具会修改本地清单"));
 
-            let arguments = serde_json::from_value(serde_json::json!({
-                "repositoryUrl": "openai/codex"
-            }))
-            .unwrap();
-            let result = client
-                .call_tool(
-                    CallToolRequestParams::new("add_accelerated_repository")
-                        .with_arguments(arguments),
-                )
-                .await
+                let arguments = serde_json::from_value(serde_json::json!({
+                    "repositoryUrl": "openai/codex"
+                }))
                 .unwrap();
+                let result = client
+                    .call_tool(
+                        CallToolRequestParams::new("add_accelerated_repository")
+                            .with_arguments(arguments),
+                    )
+                    .await
+                    .unwrap();
 
-            assert_eq!(result.is_error, Some(true));
-            assert!(app.state::<AppCore>().snapshot().unwrap().routes.is_empty());
+                assert_eq!(result.is_error, Some(true));
+                assert!(core.snapshot().unwrap().routes.is_empty());
+                assert!(updates.try_recv().is_err());
 
-            client.cancel().await.unwrap();
-            app.state::<McpServer>().stop().await;
-        });
+                client.cancel().await.unwrap();
+                server.stop().await;
+            });
     }
 
     #[test]
     fn stop_waits_until_the_listener_is_released() {
-        tauri::async_runtime::block_on(async {
-            let directory = tempfile::tempdir().unwrap();
-            let core = AppCore::new(directory.path().to_path_buf()).unwrap();
-            let app = tauri::test::mock_app();
-            app.manage(core);
-            app.manage(McpServer::default());
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let server = app.state::<McpServer>();
-            let active = server.active.lock().await;
-            server
-                .start_with_listener(app.handle().clone(), listener, active)
-                .await
-                .unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let directory = tempfile::tempdir().unwrap();
+                let core = Arc::new(AppCore::new(directory.path().to_path_buf()).unwrap());
+                let server = Arc::new(McpServer::default());
+                let (updates, _rx) = tokio::sync::mpsc::unbounded_channel();
+                let address = server
+                    .start(core, "127.0.0.1:0", updates)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                server.stop().await;
 
-            server.stop().await;
-
-            let rebound = tokio::net::TcpListener::bind(address).await.unwrap();
-            drop(rebound);
-        });
+                let rebound = tokio::net::TcpListener::bind(address).await.unwrap();
+                drop(rebound);
+            });
     }
 
     #[test]
-    fn cancelled_or_stopped_component_call_does_not_commit_after_validation() {
-        const MARKER: &str = "GITBOOST_MCP_CANCELLED_CALL_CHILD";
-        if rerun_with_isolated_git(
-            "mcp::tests::cancelled_or_stopped_component_call_does_not_commit_after_validation",
-            MARKER,
-        ) {
-            return;
-        }
-
-        tauri::async_runtime::block_on(async {
-            let sandbox = tempfile::tempdir().unwrap();
-            let fake_bin = sandbox.path().join("bin");
-            fs::create_dir(&fake_bin).unwrap();
-            let started = sandbox.path().join("probe-started");
-            let finished = sandbox.path().join("probe-finished");
-            let fake_git = fake_bin.join("git");
-            fs::write(
-                &fake_git,
-                r#"#!/bin/sh
-case "$*" in
-  *openai/codex.git*)
-    : > "$GITBOOST_MCP_PROBE_STARTED"
-    sleep 2
-    : > "$GITBOOST_MCP_PROBE_FINISHED"
-    printf '0123456789abcdef0123456789abcdef01234567\tHEAD\n'
-    ;;
-  *octocat/Hello-World.git*)
-    printf '0123456789abcdef0123456789abcdef01234567\tHEAD\n'
-    ;;
-  *) exec /usr/bin/git "$@" ;;
-esac
-"#,
-            )
-            .unwrap();
-            let mut permissions = fs::metadata(&fake_git).unwrap().permissions();
-            permissions.set_mode(0o755);
-            fs::set_permissions(&fake_git, permissions).unwrap();
-            let original_path = std::env::var_os("PATH").unwrap_or_default();
-            let mut paths = vec![fake_bin];
-            paths.extend(std::env::split_paths(&original_path));
-            unsafe {
-                std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
-                std::env::set_var("GITBOOST_MCP_PROBE_STARTED", &started);
-                std::env::set_var("GITBOOST_MCP_PROBE_FINISHED", &finished);
-            }
-
-            let core = AppCore::new(sandbox.path().join("state")).unwrap();
-            core.test_all_nodes_with_progress(|_, _| {}).unwrap();
-            let (app, endpoint) = start_test_server(core).await;
-            let client = connect(endpoint).await;
-            let arguments = serde_json::from_value(serde_json::json!({
-                "repositoryUrl": "openai/codex"
-            }))
-            .unwrap();
-            let call = client
-                .send_cancellable_request(
-                    ClientRequest::CallToolRequest(CallToolRequest::new(
-                        CallToolRequestParams::new("add_accelerated_repository")
-                            .with_arguments(arguments),
-                    )),
-                    PeerRequestOptions::no_options(),
-                )
-                .await
-                .unwrap();
-
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while !started.exists() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+    fn cancelled_or_stopped_call_does_not_commit_after_validation() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = Arc::new(AppCore::new(directory.path().to_path_buf()).unwrap());
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                for stop_server in [true, false] {
+                    let (updates, mut events) = tokio::sync::mpsc::unbounded_channel();
+                    let handler = GitBoostMcp {
+                        core: core.clone(),
+                        updates,
+                        server_cancellation: CancellationToken::new(),
+                    };
+                    let request = CancellationToken::new();
+                    if stop_server {
+                        handler.server_cancellation.cancel();
+                    } else {
+                        request.cancel();
+                    }
+                    let result = handler
+                        .commit_repository("https://github.com/openai/codex.git".into(), request)
+                        .await
+                        .unwrap();
+                    assert_eq!(result.is_error, Some(true));
+                    assert!(core.snapshot().unwrap().routes.is_empty());
+                    assert!(events.try_recv().is_err());
                 }
-            })
-            .await
-            .expect("repository validation did not start");
-            call.cancel(Some("test cancellation".into())).await.unwrap();
-            tokio::time::timeout(Duration::from_secs(4), async {
-                while !finished.exists() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("repository validation did not finish");
-            tokio::time::sleep(Duration::from_millis(100)).await;
-
-            assert!(app.state::<AppCore>().snapshot().unwrap().routes.is_empty());
-
-            fs::remove_file(&started).unwrap();
-            fs::remove_file(&finished).unwrap();
-            let arguments = serde_json::from_value(serde_json::json!({
-                "repositoryUrl": "openai/codex"
-            }))
-            .unwrap();
-            let _call = client
-                .send_cancellable_request(
-                    ClientRequest::CallToolRequest(CallToolRequest::new(
-                        CallToolRequestParams::new("add_accelerated_repository")
-                            .with_arguments(arguments),
-                    )),
-                    PeerRequestOptions::no_options(),
-                )
-                .await
-                .unwrap();
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while !started.exists() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("second repository validation did not start");
-            app.state::<McpServer>().stop().await;
-            tokio::time::timeout(Duration::from_secs(4), async {
-                while !finished.exists() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("second repository validation did not finish");
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            assert!(app.state::<AppCore>().snapshot().unwrap().routes.is_empty());
-            let _ = client.cancel().await;
-        });
+            });
     }
 
     #[test]
     #[ignore = "requires live system-node and GitHub access"]
     fn live_streamable_http_call_adds_a_public_repository() {
         let directory = tempfile::tempdir().unwrap();
-        let core = AppCore::new(directory.path().to_path_buf()).unwrap();
+        let core = Arc::new(AppCore::new(directory.path().to_path_buf()).unwrap());
         core.refresh_system_nodes().unwrap();
         core.test_all_nodes_with_progress(|_, _| {}).unwrap();
 
-        tauri::async_runtime::block_on(async {
-            let (app, endpoint) = start_test_server(core).await;
-            let client = connect(endpoint).await;
-            let arguments = serde_json::from_value(serde_json::json!({
-                "repositoryUrl": "octocat/Hello-World"
-            }))
-            .unwrap();
-
-            let result = client
-                .call_tool(
-                    CallToolRequestParams::new("add_accelerated_repository")
-                        .with_arguments(arguments),
-                )
-                .await
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (server, endpoint, mut updates) = start_test_server(&core).await;
+                let client = connect(endpoint).await;
+                let arguments = serde_json::from_value(serde_json::json!({
+                    "repositoryUrl": "octocat/Hello-World"
+                }))
                 .unwrap();
 
-            assert_ne!(result.is_error, Some(true));
-            assert_eq!(
-                app.state::<AppCore>().snapshot().unwrap().routes[0].repository_url,
-                "https://github.com/octocat/Hello-World.git"
-            );
+                let result = client
+                    .call_tool(
+                        CallToolRequestParams::new("add_accelerated_repository")
+                            .with_arguments(arguments),
+                    )
+                    .await
+                    .unwrap();
 
-            client.cancel().await.unwrap();
-            app.state::<McpServer>().stop().await;
-        });
+                assert_ne!(result.is_error, Some(true));
+                assert_eq!(updates.try_recv().unwrap().unwrap().routes.len(), 1);
+                assert_eq!(
+                    core.snapshot().unwrap().routes[0].repository_url,
+                    "https://github.com/octocat/Hello-World.git"
+                );
+
+                client.cancel().await.unwrap();
+                server.stop().await;
+            });
     }
 }

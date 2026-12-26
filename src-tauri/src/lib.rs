@@ -5,10 +5,13 @@ mod http;
 mod importer;
 mod mcp;
 mod models;
+mod router;
 mod storage;
 mod usage;
 
-use crate::{core::AppCore, models::*};
+use crate::{core::FailoverOutcome, models::*};
+use std::sync::Arc;
+type AppCore = Arc<core::AppCore>;
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -72,8 +75,10 @@ struct TrayMenu<R: Runtime> {
     refresh_version: AtomicU64,
 }
 
-fn tray_labels(settings: &Settings, nodes: &[NodeEntry]) -> (String, &'static str) {
-    let current = if settings.acceleration_enabled {
+fn tray_labels(settings: &Settings, nodes: &[NodeEntry], active: bool) -> (String, &'static str) {
+    let current = if settings.acceleration_enabled && !active {
+        "路由未完全生效"
+    } else if settings.acceleration_enabled {
         settings
             .current_node_id
             .as_ref()
@@ -99,7 +104,11 @@ fn refresh_tray<R: Runtime>(app: &tauri::AppHandle<R>, snapshot: &AppSnapshot) {
     if menu.refresh_version.load(Ordering::SeqCst) != version {
         return;
     }
-    let (status, toggle) = tray_labels(&snapshot.settings, &snapshot.nodes);
+    let (status, toggle) = tray_labels(
+        &snapshot.settings,
+        &snapshot.nodes,
+        snapshot.environment.routing_active,
+    );
     let _ = menu.status.set_text(status);
     if menu.refresh_version.load(Ordering::SeqCst) != version {
         return;
@@ -201,20 +210,46 @@ async fn refresh_system_nodes(app: tauri::AppHandle) -> CommandResult<bool> {
     Ok(result)
 }
 
+async fn start_mcp(app: &tauri::AppHandle) -> Result<(), String> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let core = app.state::<AppCore>().inner().clone();
+    let server = app.state::<Arc<mcp::McpServer>>();
+    if server
+        .start(core, mcp::MCP_BIND_ADDRESS, tx)
+        .await?
+        .is_some()
+    {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                match event {
+                    Ok(snapshot) => {
+                        let _ = app.emit("snapshot-updated", snapshot);
+                    }
+                    Err(error) => {
+                        let _ = app.emit("operation-error", error);
+                    }
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn set_mcp_enabled(app: tauri::AppHandle, enabled: bool) -> CommandResult<AppSnapshot> {
     if enabled {
-        app.state::<mcp::McpServer>().start(app.clone()).await?;
+        start_mcp(&app).await?;
         match app.state::<AppCore>().set_mcp_enabled(true) {
             Ok(snapshot) => Ok(snapshot),
             Err(error) => {
-                app.state::<mcp::McpServer>().stop().await;
+                app.state::<Arc<mcp::McpServer>>().stop().await;
                 Err(error.into())
             }
         }
     } else {
         let snapshot = app.state::<AppCore>().set_mcp_enabled(false)?;
-        app.state::<mcp::McpServer>().stop().await;
+        app.state::<Arc<mcp::McpServer>>().stop().await;
         Ok(snapshot)
     }
 }
@@ -281,8 +316,20 @@ fn set_route_scope(
     app: tauri::AppHandle,
     core: State<'_, AppCore>,
     scope: RouteScope,
+    confirm_discovery: bool,
 ) -> CommandResult<AppSnapshot> {
-    let snapshot = core.set_route_scope(scope)?;
+    let snapshot = core.set_route_scope(scope, confirm_discovery)?;
+    refresh_tray(&app, &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn set_auto_discover_public_repos(
+    app: tauri::AppHandle,
+    core: State<'_, AppCore>,
+    enabled: bool,
+) -> CommandResult<AppSnapshot> {
+    let snapshot = core.set_auto_discover_public_repos(enabled)?;
     refresh_tray(&app, &snapshot);
     Ok(snapshot)
 }
@@ -404,7 +451,13 @@ fn install_tray(app: &tauri::App) -> tauri::Result<()> {
     let snapshot = app.state::<AppCore>().snapshot().ok();
     let (status_text, toggle_text) = snapshot
         .as_ref()
-        .map(|state| tray_labels(&state.settings, &state.nodes))
+        .map(|state| {
+            tray_labels(
+                &state.settings,
+                &state.nodes,
+                state.environment.routing_active,
+            )
+        })
         .unwrap_or_else(|| ("当前线路：GitHub 直连".into(), "开启加速"));
     let status = MenuItem::with_id(app, "status", status_text, false, None::<&str>)?;
     let toggle = MenuItem::with_id(app, "toggle", toggle_text, true, None::<&str>)?;
@@ -484,6 +537,42 @@ fn install_tray(app: &tauri::App) -> tauri::Result<()> {
     }
     tray.build(app)?;
     Ok(())
+}
+
+fn start_failed_node_recheck<R: Runtime>(app: tauri::AppHandle<R>, node_id: String) {
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = app.state::<AppCore>().recheck_failed_node(&node_id);
+        match result {
+            Ok(FailoverOutcome::Skipped) => {}
+            Ok(outcome) => {
+                if let Ok(snapshot) = app.state::<AppCore>().snapshot() {
+                    crate::refresh_tray(&app, &snapshot);
+                    let _ = app.emit("snapshot-updated", snapshot);
+                }
+                match outcome {
+                    FailoverOutcome::Switched { from, to } => {
+                        let _ = app.emit(
+                            "operation-error",
+                            format!(
+                                "线路 {from} 检测失败，已切换到 {to}。请重新执行刚才的 Git 命令。"
+                            ),
+                        );
+                    }
+                    FailoverOutcome::FellBackToDirect { from } => {
+                        let _ = app.emit(
+                            "operation-error",
+                            format!("线路 {from} 检测失败，暂无其他可用线路，已恢复 GitHub 直连。请重新执行刚才的 Git 命令。"),
+                        );
+                    }
+                    FailoverOutcome::Unconfirmed => {}
+                    FailoverOutcome::Skipped => unreachable!(),
+                }
+            }
+            Err(error) => app
+                .state::<AppCore>()
+                .usage_connection_failed(&format!("automatic failover recheck failed: {error}")),
+        }
+    });
 }
 
 fn start_health_monitor(app: tauri::AppHandle) {
@@ -575,11 +664,18 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .map_err(|error| format!("无法定位应用数据目录：{error}"))?;
-            let core =
-                AppCore::new(data_dir).map_err(|error| format!("GitBoost 初始化失败：{error}"))?;
-            app.manage(core);
-            app.manage(mcp::McpServer::default());
-            usage::start_listener(app.handle().clone());
+            let Some(core) = core::AppCore::open(data_dir)
+                .map_err(|error| format!("GitBoost 初始化失败：{error}"))?
+            else {
+                app.handle().exit(0);
+                return Ok(());
+            };
+            app.manage(Arc::new(core));
+            app.manage(Arc::new(mcp::McpServer::default()));
+            let handle = app.handle().clone();
+            usage::start_listener(app.state::<AppCore>().inner().clone(), move |node| {
+                start_failed_node_recheck(handle.clone(), node);
+            });
             if let Err(error) = app.state::<AppCore>().refresh_registered_configuration() {
                 app.state::<AppCore>().configuration_refresh_failed(&error);
             }
@@ -587,7 +683,15 @@ pub fn run() {
             start_system_node_monitor(app.handle().clone());
             start_health_monitor(app.handle().clone());
             if app.state::<AppCore>().snapshot()?.settings.mcp_enabled {
-                mcp::start_enabled_server(app.handle().clone());
+                let app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) = start_mcp(&app).await {
+                        if let Ok(snapshot) = app.state::<AppCore>().set_mcp_enabled(false) {
+                            let _ = app.emit("snapshot-updated", snapshot);
+                        }
+                        let _ = app.emit("operation-error", format!("MCP 服务启动失败：{error}"));
+                    }
+                });
             }
             // Existing login items need the new background argument as well.
             if app.autolaunch().is_enabled().unwrap_or(false) {
@@ -624,6 +728,7 @@ pub fn run() {
             get_trace2_target_conflict,
             set_acceleration,
             set_route_scope,
+            set_auto_discover_public_repos,
             add_route,
             delete_route,
             run_diagnostics,
@@ -648,21 +753,23 @@ pub fn run() {
     }
 
     app.run(|app, event| {
+        if let tauri::RunEvent::Exit = event {
+            if let Some(core) = app.try_state::<AppCore>() {
+                core.shutdown();
+            }
+        }
         #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Reopen { .. } = event {
             reveal_main(app);
         }
-
-        #[cfg(not(target_os = "macos"))]
-        let _ = (app, event);
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        health_check_due, is_background_launch, project_link, reveal_main, run_node_test,
-        should_reveal_main, tray_labels, CommandError,
+        health_check_due, is_background_launch, project_link, run_node_test, should_reveal_main,
+        tray_labels, CommandError,
     };
     use crate::models::{HealthSummary, NodeDefinition, NodeEntry, Settings};
     use std::ffi::OsString;
@@ -714,16 +821,20 @@ mod tests {
         };
 
         assert_eq!(
-            tray_labels(&enabled, std::slice::from_ref(&node)),
+            tray_labels(&enabled, std::slice::from_ref(&node), true),
             ("当前线路：FastGit".into(), "关闭加速")
         );
 
+        assert_eq!(
+            tray_labels(&enabled, std::slice::from_ref(&node), false),
+            ("当前线路：路由未完全生效".into(), "关闭加速")
+        );
         let disabled = Settings {
             acceleration_enabled: false,
             ..Settings::default()
         };
         assert_eq!(
-            tray_labels(&disabled, &[node]),
+            tray_labels(&disabled, &[node], false),
             ("当前线路：GitHub 直连".into(), "开启加速")
         );
     }
@@ -746,6 +857,7 @@ mod tests {
     #[cfg(not(target_os = "windows"))]
     #[test]
     fn reveal_main_targets_the_main_window() {
+        use super::reveal_main;
         let app = tauri::test::mock_app();
         assert!(!reveal_main(app.handle()));
 

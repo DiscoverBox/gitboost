@@ -12,6 +12,8 @@ pub struct Settings {
     pub schema_version: u32,
     pub acceleration_enabled: bool,
     pub route_scope: RouteScope,
+    #[serde(default = "default_true")]
+    pub auto_discover_public_repos: bool,
     pub current_node_id: Option<String>,
     pub health_check_minutes: u32,
     pub launch_at_login: bool,
@@ -24,6 +26,8 @@ pub struct Settings {
     // 用户是否已确认“读取流量经过第三方节点”的隐私提示；与 last_applied_at（配置写入时间）语义独立
     #[serde(default)]
     pub consent_acknowledged_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub discovery_consent: bool,
 }
 
 fn default_true() -> bool {
@@ -36,6 +40,7 @@ impl Default for Settings {
             schema_version: SCHEMA_VERSION,
             acceleration_enabled: false,
             route_scope: RouteScope::Allowlist,
+            auto_discover_public_repos: true,
             current_node_id: None,
             health_check_minutes: DEFAULT_HEALTH_CHECK_MINUTES,
             launch_at_login: false,
@@ -44,7 +49,27 @@ impl Default for Settings {
             usage_logging_enabled: true,
             last_applied_at: None,
             consent_acknowledged_at: None,
+            discovery_consent: false,
         }
+    }
+}
+
+impl Settings {
+    pub fn requires_routes(&self) -> bool {
+        self.route_scope == RouteScope::Allowlist && !self.auto_discover_public_repos
+    }
+
+    pub fn discovery_requested(&self) -> bool {
+        self.route_scope == RouteScope::Allowlist && self.auto_discover_public_repos
+    }
+
+    pub fn has_consent(&self) -> bool {
+        self.consent_acknowledged_at.is_some()
+            && (!self.discovery_requested() || self.discovery_consent)
+    }
+
+    pub fn discovery_active(&self) -> bool {
+        self.acceleration_enabled && self.discovery_requested()
     }
 }
 
@@ -154,6 +179,8 @@ pub struct EnvironmentSummary {
     pub conflicts: usize,
     pub conflict_scan_error: Option<String>,
     pub trace2_target_overridden: bool,
+    pub discovery_warning: Option<String>,
+    pub routing_active: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

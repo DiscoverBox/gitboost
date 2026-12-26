@@ -2,7 +2,7 @@
 
 GitBoost 为公开 GitHub 仓库选择可用的 HTTPS 加速线路。仓库里的 `origin` 仍然是 `https://github.com/...`，更换线路时不用修改 remote；GitBoost 写入的规则默认让 push 直连 GitHub。
 
-> GitBoost 只适合加速公开仓库。第三方镜像能够看到仓库路径和传输内容，请勿用它访问私有仓库或传输敏感信息。
+> “仅加速清单”默认开启“自动发现公开仓库”。开启加速后，第三方节点可能通过匿名检测获知清单外的仓库名称，包括私有仓库名称。若需保密，请先在“路由清单”中关闭自动发现，只添加公开仓库。第三方节点能看到经它加速的仓库路径和传输内容。
 
 ## 下载与开始使用
 
@@ -42,7 +42,7 @@ git clone https://github.com/owner/repository.git
 
 这条命令需要从 GitHub 取得仓库。GitHub 无法稳定访问时，添加 Marketplace、安装 Plugin 和后续更新都可能失败。
 
-开启全局加速，或把对应的公开仓库加入路由清单后，GitBoost 会处理这类 GitHub HTTPS Git 请求。原来的 `owner/repo` 安装方式不用改，其他来源和安装方式见 [Claude Code 官方文档](https://code.claude.com/docs/en/discover-plugins)。
+开启加速后，GitBoost 默认会自动发现这类可匿名读取的公开仓库。关闭自动发现时，可以把对应的公开仓库加入路由清单。原来的 `owner/repo` 安装方式不用改，其他来源和安装方式见 [Claude Code 官方文档](https://code.claude.com/docs/en/discover-plugins)。
 
 ## 系统架构
 
@@ -61,13 +61,16 @@ flowchart LR
     Config --> Git["系统 Git<br/>url.insteadOf 透明重写"]
     Git --> Direct["GitHub 直连"]
     Git --> Mirror["第三方加速线路"]
+    Git -->|"清单外的 HTTPS 读取"| Discovery["本机自动发现"]
+    Discovery -->|"可匿名读取，302"| Mirror
+    Discovery -->|"无法确认，302"| Direct
 
     Git --> Trace["Git Trace2 事件"]
     Trace --> Core
     Core --> Store["本地设置、健康状态<br/>脱敏使用日志"]
 ```
 
-GitBoost 不提供代理服务。它只检测第三方线路，并通过独立的 `gitboost.gitconfig` 接入系统 Git。设置、节点状态和脱敏后的使用日志都保存在本机。
+GitBoost 通过独立的 `gitboost.gitconfig` 接入系统 Git。开启自动发现后，本机服务通过当前节点匿名探测仓库，将结果缓存 5 分钟。Git 跟随重定向直接下载代码。设置、节点状态和脱敏后的使用日志都保存在本机。
 
 ## MCP 自动添加公开仓库
 
@@ -138,10 +141,10 @@ npm run tauri dev
 | `npm run test:scripts` | 版本与发布脚本测试 |
 | `cargo test --manifest-path src-tauri/Cargo.toml` | Rust 单元测试 |
 | `npm run test:ui` | Playwright 桌面界面测试 |
-| `npm run test:integration` | 使用真实系统节点和 `git ls-remote` 的核心链路集成测试，需要网络 |
+| `npm run test:integration` | 使用系统 Git、Git LFS、真实公网节点和 MCP 服务验证路由及失败恢复，需要网络 |
 | `npm run test:all` | 前端、脚本、Rust 和界面测试；不包含需要网络的集成测试 |
 
-集成测试使用隔离的临时 Git 全局配置，不会修改开发机的 `~/.gitconfig`。
+集成测试使用隔离的临时 Git 全局配置，不会修改开发机的 `~/.gitconfig`。请先安装 Git LFS。公网测试会间隔执行，避免连续请求触发镜像限流。
 
 ### 构建安装包
 

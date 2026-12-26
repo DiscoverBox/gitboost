@@ -4,7 +4,6 @@ use crate::models::{
 use chrono::Utc;
 use std::{
     fs,
-    io::Read,
     path::Path,
     process::{Command, Output, Stdio},
     time::{Duration, Instant},
@@ -141,11 +140,19 @@ pub fn probe_repository(
     node: &NodeDefinition,
     repository_url: &str,
 ) -> Result<RepositoryProbeStatus, String> {
+    probe_repository_with_timeout(node, repository_url, COMMAND_TIMEOUT)
+}
+
+pub fn probe_repository_with_timeout(
+    node: &NodeDefinition,
+    repository_url: &str,
+    timeout: Duration,
+) -> Result<RepositoryProbeStatus, String> {
     let config = format!("url.{}.insteadOf=https://github.com/", node.rewrite_base);
     let output = run_git_with_environment(
         ["-c", config.as_str(), "ls-remote", repository_url, "HEAD"],
         None,
-        COMMAND_TIMEOUT,
+        timeout,
         GitEnvironment::AnonymousProbe,
     )?;
     if output.status.success() && valid_ls_remote(&output.stdout) {
@@ -165,9 +172,11 @@ fn valid_ls_remote(bytes: &[u8]) -> bool {
         let mut parts = line.split_whitespace();
         let hash = parts.next().unwrap_or_default();
         let reference = parts.next().unwrap_or_default();
-        hash.len() >= 40
+        matches!(hash.len(), 40 | 64)
+            && !hash.bytes().all(|byte| byte == b'0')
             && hash.chars().all(|character| character.is_ascii_hexdigit())
             && reference == "HEAD"
+            && parts.next().is_none()
     })
 }
 
@@ -248,6 +257,7 @@ pub fn build_config(
     node: Option<&NodeDefinition>,
     routes: &[RouteEntry],
     trace_socket: Option<&Path>,
+    discovery_port: Option<u16>,
 ) -> Result<String, String> {
     let mut output =
         String::from("# Managed by GitBoost. Do not store credentials in this file.\n");
@@ -287,6 +297,12 @@ pub fn build_config(
                     "[url \"{accelerated}\"]\n\tinsteadOf = {repository}\n\n"
                 ));
             }
+            if settings.discovery_active() {
+                let port = discovery_port.ok_or("本机自动发现服务尚未启动")?;
+                output.push_str(&format!(
+                    "[url \"http://127.0.0.1:{port}/\"]\n\tinsteadOf = https://github.com/\n\n"
+                ));
+            }
         }
     }
     output.push_str("[url \"https://github.com/\"]\n\tpushInsteadOf = https://github.com/\n");
@@ -297,30 +313,187 @@ fn escape_subsection(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-pub fn include_registered(config_path: &Path) -> bool {
-    matching_include_values(config_path).is_ok_and(|values| !values.is_empty())
+// Remove only the generated loopback section, even if settings or Git itself
+// are unavailable during crash recovery. Manual rules and Trace2 stay intact.
+pub fn without_discovery(config: &str) -> String {
+    let mut lines = config.split_inclusive('\n').peekable();
+    let mut result = String::new();
+    while let Some(line) = lines.next() {
+        if line.starts_with("[url \"http://127.0.0.1:")
+            && lines
+                .next_if(|line| line.trim() == "insteadOf = https://github.com/")
+                .is_some()
+        {
+            lines.next_if(|line| line.trim().is_empty());
+        } else {
+            result.push_str(line);
+        }
+    }
+    result
 }
 
-fn matching_include_values(config_path: &Path) -> Result<Vec<String>, String> {
+pub fn check_discovery_environment(port: Option<u16>) -> Result<Option<String>, String> {
+    let temp = tempfile::tempdir().map_err(|error| format!("无法创建诊断目录：{error}"))?;
     let output = run_git(
-        ["config", "--global", "--get-all", "include.path"],
+        [
+            "config",
+            "--includes",
+            "--null",
+            "--get-regexp",
+            r"^http(\..*)?\.(followredirects|extraheader)$",
+        ],
+        Some(temp.path()),
+        Duration::from_secs(5),
+    )?;
+    if output.status.code() == Some(1) {
+        return Ok(None);
+    }
+    if !output.status.success() {
+        return Err("无法检查 Git HTTP 配置，请先检查 Git 环境".into());
+    }
+
+    let config = String::from_utf8_lossy(&output.stdout);
+    let mut github_headers = std::collections::HashSet::new();
+    let mut headers = std::collections::HashSet::new();
+    let mut urls = std::collections::HashSet::new();
+    for entry in config.split_terminator('\0') {
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, "true"));
+        let Some((scope, key)) = key.rsplit_once('.') else {
+            continue;
+        };
+        let scope = scope.strip_prefix("http.").unwrap_or("");
+        let url = Url::parse(scope).ok();
+        let host = url.as_ref().and_then(Url::host_str);
+        if host == Some("github.com") && key == "extraheader" {
+            if value.is_empty() {
+                github_headers.remove(scope);
+            } else {
+                github_headers.insert(scope);
+            }
+            continue;
+        }
+        if !scope.is_empty()
+            && !url.as_ref().is_some_and(|u| {
+                u.scheme() == "http"
+                    && host == Some("127.0.0.1")
+                    && u.port_or_known_default() == port
+            })
+        {
+            continue;
+        }
+        if key == "extraheader" {
+            // Each scope can have multiple headers. An empty entry resets its list.
+            if value.is_empty() {
+                headers.remove(scope);
+            } else {
+                headers.insert(scope);
+            }
+        } else if scope.is_empty() {
+            urls.insert(
+                port.map(|p| format!("http://127.0.0.1:{p}/"))
+                    .unwrap_or_default(),
+            );
+        } else {
+            urls.insert(scope.to_owned());
+        }
+    }
+    if !headers.is_empty() {
+        return Err(
+            "http.extraHeader 可能随重定向发送给其他主机，请移除该请求头或限定到具体的 HTTPS 主机"
+                .into(),
+        );
+    }
+    for url in urls {
+        // Git handles URL priority, boolean aliases and numeric values. "initial"
+        // is the one non-boolean mode supported by git-remote-http.
+        let read = |format| {
+            if url.is_empty() {
+                run_git(
+                    [
+                        "config",
+                        "--includes",
+                        format,
+                        "--get",
+                        "http.followRedirects",
+                    ],
+                    Some(temp.path()),
+                    Duration::from_secs(5),
+                )
+            } else {
+                run_git(
+                    [
+                        "config",
+                        "--includes",
+                        format,
+                        "--get-urlmatch",
+                        "http.followRedirects",
+                        &url,
+                    ],
+                    Some(temp.path()),
+                    Duration::from_secs(5),
+                )
+            }
+        };
+        let raw = read("--no-type")?;
+        if raw.status.code() == Some(1)
+            || raw.status.success()
+                && String::from_utf8_lossy(&raw.stdout)
+                    .trim()
+                    .eq_ignore_ascii_case("initial")
+        {
+            continue;
+        }
+        let enabled = read("--type=bool")?;
+        if !enabled.status.success() || String::from_utf8_lossy(&enabled.stdout).trim() != "true" {
+            return Err(
+                "自动发现需要 Git 跟随重定向，请将 http.followRedirects 改为 initial 或 true"
+                    .into(),
+            );
+        }
+    }
+    Ok((!github_headers.is_empty()).then(|| "检测到 GitHub 专属的 http.extraHeader，重定向后可能影响私有仓库认证，建议使用 Git 凭据助手。".into()))
+}
+
+pub fn include_registered(config_path: &Path) -> bool {
+    global_includes(config_path).is_ok_and(|(_, values)| !values.is_empty())
+}
+
+fn global_includes(
+    config_path: &Path,
+) -> Result<(Option<std::path::PathBuf>, Vec<String>), String> {
+    let output = run_git(
+        [
+            "config",
+            "--global",
+            "--null",
+            "--show-origin",
+            "--get-all",
+            "include.path",
+        ],
         None,
         Duration::from_secs(5),
     )?;
     if output.status.code() == Some(1) {
-        return Ok(vec![]);
+        return Ok((None, vec![]));
     }
     if !output.status.success() {
         return Err(command_error(&output));
     }
     let mut values = vec![];
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let line = line.trim();
-        if same_config_file(Path::new(line), config_path)? {
-            values.push(line.to_owned());
+    let mut source = None;
+    let text = String::from_utf8(output.stdout).map_err(|_| "无法解析 Git 全局配置路径")?;
+    let mut fields = text.split_terminator('\0');
+    while let Some(origin) = fields.next() {
+        let file = origin
+            .strip_prefix("file:")
+            .ok_or("无法定位 Git 全局配置文件")?;
+        let path = fields.next().ok_or("无法读取 include 路径")?;
+        source = Some(std::path::PathBuf::from(file));
+        if same_config_file(Path::new(path), config_path)? {
+            values.push(path.to_owned());
         }
     }
-    Ok(values)
+    Ok((source, values))
 }
 
 fn same_config_file(left: &Path, right: &Path) -> Result<bool, String> {
@@ -329,8 +502,14 @@ fn same_config_file(left: &Path, right: &Path) -> Result<bool, String> {
     Ok(fs::canonicalize(left).is_ok_and(|left| left == right))
 }
 
-pub fn register_include(config_path: &Path) -> Result<(), String> {
-    if !matching_include_values(config_path)?.is_empty() {
+pub fn register_include(config_path: &Path, replace_trace2: bool) -> Result<(), String> {
+    let (source, values) = global_includes(config_path)?;
+    if replace_trace2 {
+        if let Some(file) = source {
+            return edit_include(&file, values, Some(config_path));
+        }
+    }
+    if !values.is_empty() {
         return Ok(());
     }
     let path = config_path.to_string_lossy();
@@ -346,37 +525,61 @@ pub fn register_include(config_path: &Path) -> Result<(), String> {
     }
 }
 
-pub fn register_include_last(config_path: &Path) -> Result<(), String> {
-    unregister_include(config_path)?;
-    register_include(config_path)
+pub fn unregister_include(config_path: &Path) -> Result<(), String> {
+    let (source, values) = global_includes(config_path)?;
+    if let Some(file) = source.filter(|_| !values.is_empty()) {
+        edit_include(&file, values, None)?;
+    }
+    Ok(())
 }
 
-pub fn unregister_include(config_path: &Path) -> Result<(), String> {
-    let mut values = matching_include_values(config_path)?;
+// Reordering for explicit Trace2 takeover requires removing and adding in
+// one commit. Use Git's lock convention so no intermediate order is visible.
+fn edit_include(file: &Path, mut values: Vec<String>, append: Option<&Path>) -> Result<(), String> {
+    use std::io::Write;
+    let path = fs::canonicalize(file).map_err(|e| e.to_string())?;
+    let mut lock = path.as_os_str().to_owned();
+    lock.push(".lock");
+    let owned = fs::File::create_new(&lock).map_err(|e| format!("无法锁定 Git 全局配置：{e}"))?;
+    drop(owned);
+    let staged = tempfile::TempPath::try_from_path(lock).map_err(|e| e.to_string())?;
+    fs::copy(&path, &staged).map_err(|e| e.to_string())?;
     values.sort();
     values.dedup();
     for value in values {
         let output = run_git(
             [
                 "config",
-                "--global",
+                "--file",
+                &staged.to_string_lossy(),
                 "--unset-all",
                 "--fixed-value",
                 "include.path",
-                value.as_str(),
+                &value,
             ],
             None,
             Duration::from_secs(8),
         )?;
-        if !output.status.success() && output.status.code() != Some(5) {
+        if !output.status.success() {
             return Err(command_error(&output));
         }
     }
-    if matching_include_values(config_path)?.is_empty() {
-        Ok(())
-    } else {
-        Err("无法精确移除 GitBoost 的 include.path".into())
+    if let Some(config_path) = append {
+        let mut output = fs::OpenOptions::new()
+            .append(true)
+            .open(&staged)
+            .map_err(|e| e.to_string())?;
+        writeln!(
+            output,
+            "\n[include]\n\tpath = \"{}\"",
+            escape_subsection(&config_path.to_string_lossy())
+        )
+        .map_err(|e| e.to_string())?;
+        output.sync_all().map_err(|e| e.to_string())?;
     }
+    staged
+        .persist(&path)
+        .map_err(|e| format!("无法更新 Git 全局配置：{e}"))
 }
 
 pub fn external_trace2_target(config_path: &Path) -> Result<Option<String>, String> {
@@ -755,6 +958,8 @@ fn run_git_with_environment<const N: usize>(
         command
             .env_remove("SSH_ASKPASS")
             .env_remove("SSH_ASKPASS_REQUIRE")
+            .env_remove("NETRC")
+            .env_remove("CURL_HOME")
             .env("HOME", directory.path())
             .env("USERPROFILE", directory.path())
             .env("XDG_CONFIG_HOME", directory.path())
@@ -789,21 +994,11 @@ fn run_git_with_environment<const N: usize>(
             .wait_with_output()
             .map_err(|error| format!("读取 Git 输出失败：{error}")),
         None => {
+            // A remote helper can keep the pipe open after Git is killed.
+            // Draining it here would defeat the anonymous probe timeout.
             let _ = child.kill();
-            let mut stderr = String::new();
-            if let Some(mut pipe) = child.stderr.take() {
-                let _ = pipe.read_to_string(&mut stderr);
-            }
             let _ = child.wait();
-            Err(format!(
-                "Git 命令超时（{} 秒）{}",
-                timeout.as_secs(),
-                if stderr.is_empty() {
-                    "".into()
-                } else {
-                    format!("：{}", sanitize_line(&stderr))
-                }
-            ))
+            Err(format!("Git 命令超时（{} 秒）", timeout.as_secs()))
         }
     }
 }
@@ -819,15 +1014,124 @@ mod tests {
     }
 
     #[test]
+    fn discovery_is_the_fallback_only_for_plain_github_https_reads() {
+        let settings = Settings {
+            acceleration_enabled: true,
+            ..Settings::default()
+        };
+        let route = RouteEntry {
+            id: "manual".into(),
+            repository_url: "https://github.com/owner/listed.git".into(),
+            created_at: Utc::now(),
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("gitboost.gitconfig");
+        assert!(build_config(&settings, Some(&node()), &[], None, None).is_err());
+        let config = build_config(&settings, Some(&node()), &[route], None, Some(38127)).unwrap();
+        fs::write(&path, &config).unwrap();
+        for (url, expected) in [
+            (
+                "https://github.com/owner/listed",
+                "https://fastgit.cc/https://github.com/owner/listed",
+            ),
+            (
+                "https://github.com/owner/listed.git",
+                "https://fastgit.cc/https://github.com/owner/listed.git",
+            ),
+            (
+                "https://github.com/owner/other",
+                "http://127.0.0.1:38127/owner/other",
+            ),
+            (
+                "https://github.com/owner/other.git",
+                "http://127.0.0.1:38127/owner/other.git",
+            ),
+            (
+                "git@github.com:owner/repo.git",
+                "git@github.com:owner/repo.git",
+            ),
+            (
+                "https://user@github.com/owner/repo.git",
+                "https://user@github.com/owner/repo.git",
+            ),
+        ] {
+            let (fetch, push) = effective_urls_isolated(&path, url).unwrap();
+            assert_eq!(fetch, expected);
+            assert_eq!(push, url);
+        }
+        let cleaned = without_discovery(&config);
+        assert!(!cleaned.contains("127.0.0.1"));
+        assert!(cleaned.contains("owner/listed"));
+        assert!(cleaned.contains("pushInsteadOf"));
+    }
+
+    #[test]
+    fn checks_discovery_http_settings_without_disclosing_header_values() {
+        const MARKER: &str = "GITBOOST_HTTP_CHECK_CHILD";
+        if std::env::var_os(MARKER).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "git::tests::checks_discovery_http_settings_without_disclosing_header_values",
+                ])
+                .env(MARKER, "1")
+                .env("GIT_CONFIG_GLOBAL", dir.path().join("global"))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let path = std::env::var_os("GIT_CONFIG_GLOBAL").unwrap();
+        let check = |config: &str| {
+            fs::write(&path, config).unwrap();
+            check_discovery_environment(Some(38127))
+        };
+        for value in ["false", "OFF", "no", "0", "00", ""] {
+            assert!(check(&format!("[http]\nfollowRedirects = {value}\n")).is_err());
+        }
+        for value in ["yes", "true", "1", "initial"] {
+            assert_eq!(
+                check(&format!("[http]\nfollowRedirects = {value}\n")),
+                Ok(None)
+            );
+        }
+        let local = "[http \"http://127.0.0.1:38127/\"]";
+        assert!(check(&format!("{local}\nfollowRedirects = false")).is_err());
+        for header in ["[http]", local] {
+            let error = check(&format!(
+                "{header}\nextraHeader = Authorization: private-value"
+            ))
+            .unwrap_err();
+            assert!(error.contains("extraHeader") && !error.contains("private-value"));
+        }
+        assert_eq!(check("[http \"http://127.0.0.1:1234/\"]\nextraHeader = X-Test: value\nfollowRedirects = false"),Ok(None));
+        assert_eq!(
+            check("[http]\nextraHeader = X-Test: value\nextraHeader ="),
+            Ok(None)
+        );
+        assert!(
+            check("[http \"https://github.com/\"]\nextraHeader = X-Key: private-value")
+                .unwrap()
+                .unwrap()
+                .contains("私有仓库认证")
+        );
+    }
+
+    #[test]
     fn builds_allowlist_without_global_fetch_rule() {
-        let mut settings = Settings::default();
-        settings.acceleration_enabled = true;
+        let settings = Settings {
+            acceleration_enabled: true,
+            auto_discover_public_repos: false,
+            ..Settings::default()
+        };
         let routes = vec![RouteEntry {
             id: "1".into(),
             repository_url: "https://github.com/openai/codex.git".into(),
             created_at: Utc::now(),
         }];
-        let config = build_config(&settings, Some(&node()), &routes, None).unwrap();
+        let config = build_config(&settings, Some(&node()), &routes, None, None).unwrap();
         assert!(config.contains("[url \"https://fastgit.cc/https://github.com/openai/codex\"]"));
         assert!(config.contains("insteadOf = https://github.com/openai/codex\n"));
         assert!(!config.contains("insteadOf = https://github.com/openai/codex.git"));
@@ -837,8 +1141,11 @@ mod tests {
 
     #[test]
     fn allowlist_rewrite_preserves_git_and_repository_suffixes() {
-        let mut settings = Settings::default();
-        settings.acceleration_enabled = true;
+        let settings = Settings {
+            acceleration_enabled: true,
+            auto_discover_public_repos: false,
+            ..Settings::default()
+        };
         let routes = vec![RouteEntry {
             id: "1".into(),
             repository_url: "https://github.com/foru17/neko-master.git".into(),
@@ -848,7 +1155,7 @@ mod tests {
         let config_path = directory.path().join("gitboost.gitconfig");
         fs::write(
             &config_path,
-            build_config(&settings, Some(&node()), &routes, None).unwrap(),
+            build_config(&settings, Some(&node()), &routes, None, None).unwrap(),
         )
         .unwrap();
 
@@ -960,6 +1267,7 @@ mod tests {
             None,
             &[],
             Some(Path::new("/tmp/gitboost-trace.sock")),
+            None,
         )
         .unwrap();
         assert!(config.contains("eventTarget = \"af_unix:stream:/tmp/gitboost-trace.sock\""));
@@ -979,6 +1287,7 @@ mod tests {
             Some(&node()),
             &[],
             Some(Path::new("/tmp/gitboost-trace.sock")),
+            None,
         )
         .unwrap();
 
@@ -987,22 +1296,26 @@ mod tests {
 
     #[test]
     fn direct_config_has_no_rewrite() {
-        let mut settings = Settings::default();
-        settings.usage_logging_enabled = false;
-        assert_eq!(build_config(&settings, Some(&node()), &[], None).unwrap(), "# Managed by GitBoost. Do not store credentials in this file.\n# Acceleration is disabled; GitHub remains direct.\n");
+        let settings = Settings {
+            usage_logging_enabled: false,
+            ..Settings::default()
+        };
+        assert_eq!(build_config(&settings, Some(&node()), &[], None, None).unwrap(), "# Managed by GitBoost. Do not store credentials in this file.\n# Acceleration is disabled; GitHub remains direct.\n");
     }
 
     #[test]
     fn global_mode_ignores_repository_routes() {
-        let mut settings = Settings::default();
-        settings.acceleration_enabled = true;
-        settings.route_scope = RouteScope::Global;
+        let settings = Settings {
+            acceleration_enabled: true,
+            route_scope: RouteScope::Global,
+            ..Settings::default()
+        };
         let routes = vec![RouteEntry {
             id: "1".into(),
             repository_url: "https://github.com/openai/codex.git".into(),
             created_at: Utc::now(),
         }];
-        let config = build_config(&settings, Some(&node()), &routes, None).unwrap();
+        let config = build_config(&settings, Some(&node()), &routes, None, None).unwrap();
         assert!(config.contains("insteadOf = https://github.com/"));
         assert!(!config.contains("openai/codex.git"));
     }

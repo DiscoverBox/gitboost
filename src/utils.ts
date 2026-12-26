@@ -1,4 +1,8 @@
-import type { HealthSummary, NodeEntry, NodeStatus } from "./types";
+import type { HealthSummary, NodeEntry, NodeStatus, RouteScope, Settings } from "./types";
+
+export function needsDiscoveryConsent(settings: Pick<Settings, "autoDiscoverPublicRepos" | "discoveryConsent">, scope: RouteScope): boolean {
+  return scope === "allowlist" && settings.autoDiscoverPublicRepos && !settings.discoveryConsent;
+}
 
 export const statusLabel: Record<NodeStatus, string> = {
   untested: "未检测",

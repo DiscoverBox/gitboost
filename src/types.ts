@@ -6,6 +6,8 @@ export interface Settings {
   schemaVersion: number;
   accelerationEnabled: boolean;
   routeScope: RouteScope;
+  autoDiscoverPublicRepos: boolean;
+  discoveryConsent: boolean;
   currentNodeId: string | null;
   healthCheckMinutes: number;
   launchAtLogin: boolean;
@@ -53,10 +55,12 @@ export interface EnvironmentSummary {
   gitPath: string | null;
   gitVersion: string | null;
   includeRegistered: boolean;
+  routingActive: boolean;
   configPath: string;
   conflicts: number;
   conflictScanError: string | null;
   trace2TargetOverridden?: boolean;
+  discoveryWarning?: string | null;
 }
 
 export interface AppSnapshot {

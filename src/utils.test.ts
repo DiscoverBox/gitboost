@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { formatLatency, friendlyError, statusLabel, successRate } from "./utils";
+import { formatLatency, friendlyError, needsDiscoveryConsent, statusLabel, successRate } from "./utils";
+
+describe("discovery confirmation", () => {
+  it("checks the destination scope independently of general acceleration consent", () => {
+    const settings = { autoDiscoverPublicRepos: true, discoveryConsent: false };
+    expect(needsDiscoveryConsent(settings, "global")).toBe(false);
+    expect(needsDiscoveryConsent(settings, "allowlist")).toBe(true);
+    expect(needsDiscoveryConsent({ ...settings, discoveryConsent: true }, "allowlist")).toBe(false);
+    expect(needsDiscoveryConsent({ ...settings, autoDiscoverPublicRepos: false }, "allowlist")).toBe(false);
+  });
+});
 
 describe("display utilities", () => {
   it("formats node timing without inventing data", () => {

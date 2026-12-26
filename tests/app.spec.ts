@@ -38,7 +38,8 @@ test("core desktop workflow is navigable", async ({ page }) => {
   await expect(page.getByRole("dialog", { name: "添加节点" })).toBeHidden();
 
   await page.getByRole("button", { name: "路由清单", exact: true }).click();
-  await expect(page.getByText("访问私有仓库或不确定时，建议仅加速清单。")).toBeVisible();
+  await expect(page.getByRole("switch", { name: "自动发现公开仓库" })).toBeChecked();
+  await expect(page.getByText("第三方节点可能获知私有仓库名称。")).toBeVisible();
   await expect(page.getByRole("textbox", { name: "GitHub 仓库" })).toHaveAttribute("placeholder", "owner/repository 或完整 GitHub 地址");
 
   await page.getByRole("button", { name: "文件下载", exact: true }).click();
@@ -124,10 +125,10 @@ test("Windows uses stable native typography without changing desktop geometry", 
 test("system node refresh reports whether the catalog changed", async ({ page }) => {
   await page.addInitScript(() => {
     const snapshot: AppSnapshot = {
-      settings: { schemaVersion: 1, accelerationEnabled: false, routeScope: "allowlist", currentNodeId: null, healthCheckMinutes: 30, launchAtLogin: false, logLevel: "info", mcpEnabled: false, usageLoggingEnabled: true, lastAppliedAt: null, consentAcknowledgedAt: null },
+      settings: { schemaVersion: 1, accelerationEnabled: false, routeScope: "allowlist", autoDiscoverPublicRepos: false, discoveryConsent: false, currentNodeId: null, healthCheckMinutes: 30, launchAtLogin: false, logLevel: "info", mcpEnabled: false, usageLoggingEnabled: true, lastAppliedAt: null, consentAcknowledgedAt: null },
       nodes: [{ id: "system", name: "system", rewriteBase: "https://proxy.example/https://github.com/", enabled: true, builtIn: true, health: { status: "untested", inAutoPool: false, successCount: 0, attemptCount: 0, medianLatencyMs: null, consecutiveFailures: 0, checkedAt: null, failureReason: null } }],
       routes: [],
-      environment: { gitAvailable: true, gitPath: "/usr/bin/git", gitVersion: "git version 2.51.1", includeRegistered: false, configPath: "/tmp/gitboost.gitconfig", conflicts: 0, conflictScanError: null },
+      environment: { gitAvailable: true, routingActive: false, gitPath: "/usr/bin/git", gitVersion: "git version 2.51.1", includeRegistered: false, configPath: "/tmp/gitboost.gitconfig", conflicts: 0, conflictScanError: null },
     };
     let refreshCount = 0;
     Object.assign(window, { __TAURI_INTERNALS__: { invoke: async (command: string) => {
@@ -157,10 +158,10 @@ test("raw file download keeps unattempted lines after the first line succeeds", 
       { id: "node-four", name: "Node Four", rewriteBase: "https://four.example/https://github.com/", enabled: true, builtIn: false, health: { status: "slow", inAutoPool: true, successCount: 1, attemptCount: 2, medianLatencyMs: 80, consecutiveFailures: 0, checkedAt: "2026-08-14T00:00:00Z", failureReason: null } },
     ];
     const snapshot: AppSnapshot = {
-      settings: { schemaVersion: 1, accelerationEnabled: false, routeScope: "allowlist", currentNodeId: null, healthCheckMinutes: 30, launchAtLogin: false, logLevel: "info", mcpEnabled: false, usageLoggingEnabled: true, lastAppliedAt: null, consentAcknowledgedAt: null },
+      settings: { schemaVersion: 1, accelerationEnabled: false, routeScope: "allowlist", autoDiscoverPublicRepos: false, discoveryConsent: false, currentNodeId: null, healthCheckMinutes: 30, launchAtLogin: false, logLevel: "info", mcpEnabled: false, usageLoggingEnabled: true, lastAppliedAt: null, consentAcknowledgedAt: null },
       nodes,
       routes: [],
-      environment: { gitAvailable: true, gitPath: "/usr/bin/git", gitVersion: "git version 2.51.1", includeRegistered: false, configPath: "/tmp/gitboost.gitconfig", conflicts: 0, conflictScanError: null },
+      environment: { gitAvailable: true, routingActive: false, gitPath: "/usr/bin/git", gitVersion: "git version 2.51.1", includeRegistered: false, configPath: "/tmp/gitboost.gitconfig", conflicts: 0, conflictScanError: null },
     };
     const calls: { command: string; args: Record<string, unknown> }[] = [];
     const originalUrl = "https://raw.githubusercontent.com/iOfficeAI/OfficeCLI/main/install.sh";
@@ -217,10 +218,10 @@ test("raw file download keeps remaining lines after a failed fallback batch", as
       health: { status: "available", inAutoPool: true, successCount: 2, attemptCount: 2, medianLatencyMs: 20 + index, consecutiveFailures: 0, checkedAt: "2026-08-14T00:00:00Z", failureReason: null },
     }));
     const snapshot: AppSnapshot = {
-      settings: { schemaVersion: 1, accelerationEnabled: false, routeScope: "allowlist", currentNodeId: null, healthCheckMinutes: 30, launchAtLogin: false, logLevel: "info", mcpEnabled: false, usageLoggingEnabled: true, lastAppliedAt: null, consentAcknowledgedAt: null },
+      settings: { schemaVersion: 1, accelerationEnabled: false, routeScope: "allowlist", autoDiscoverPublicRepos: false, discoveryConsent: false, currentNodeId: null, healthCheckMinutes: 30, launchAtLogin: false, logLevel: "info", mcpEnabled: false, usageLoggingEnabled: true, lastAppliedAt: null, consentAcknowledgedAt: null },
       nodes,
       routes: [],
-      environment: { gitAvailable: true, gitPath: "/usr/bin/git", gitVersion: "git version 2.51.1", includeRegistered: false, configPath: "/tmp/gitboost.gitconfig", conflicts: 0, conflictScanError: null },
+      environment: { gitAvailable: true, routingActive: false, gitPath: "/usr/bin/git", gitVersion: "git version 2.51.1", includeRegistered: false, configPath: "/tmp/gitboost.gitconfig", conflicts: 0, conflictScanError: null },
     };
     const calls: { command: string; args: Record<string, unknown> }[] = [];
     const originalUrl = "https://raw.githubusercontent.com/iOfficeAI/OfficeCLI/main/install.sh";
@@ -267,10 +268,10 @@ test("another operation cannot replace an active download busy state", async ({ 
   await page.addInitScript(() => {
     const node: AppSnapshot["nodes"][number] = { id: "node-one", name: "Node One", rewriteBase: "https://one.example/https://github.com/", enabled: true, builtIn: false, health: { status: "available", inAutoPool: true, successCount: 2, attemptCount: 2, medianLatencyMs: 20, consecutiveFailures: 0, checkedAt: "2026-08-14T00:00:00Z", failureReason: null } };
     const snapshot: AppSnapshot = {
-      settings: { schemaVersion: 1, accelerationEnabled: false, routeScope: "allowlist", currentNodeId: null, healthCheckMinutes: 30, launchAtLogin: false, logLevel: "info", mcpEnabled: false, usageLoggingEnabled: true, lastAppliedAt: null, consentAcknowledgedAt: null },
+      settings: { schemaVersion: 1, accelerationEnabled: false, routeScope: "allowlist", autoDiscoverPublicRepos: false, discoveryConsent: false, currentNodeId: null, healthCheckMinutes: 30, launchAtLogin: false, logLevel: "info", mcpEnabled: false, usageLoggingEnabled: true, lastAppliedAt: null, consentAcknowledgedAt: null },
       nodes: [node],
       routes: [],
-      environment: { gitAvailable: true, gitPath: "/usr/bin/git", gitVersion: "git version 2.51.1", includeRegistered: false, configPath: "/tmp/gitboost.gitconfig", conflicts: 0, conflictScanError: null },
+      environment: { gitAvailable: true, routingActive: false, gitPath: "/usr/bin/git", gitVersion: "git version 2.51.1", includeRegistered: false, configPath: "/tmp/gitboost.gitconfig", conflicts: 0, conflictScanError: null },
     };
     const originalUrl = "https://raw.githubusercontent.com/iOfficeAI/OfficeCLI/main/install.sh";
     const target = { originalUrl, acceleratedUrl: `https://one.example/${originalUrl}`, fileName: "install.sh", nodeId: node.id, nodeName: node.name };
@@ -334,10 +335,10 @@ test("another operation cannot replace an active download busy state", async ({ 
 test("node detection shows usable-node target progress", async ({ page }) => {
   await page.addInitScript(() => {
     const snapshot: AppSnapshot = {
-      settings: { schemaVersion: 1, accelerationEnabled: false, routeScope: "allowlist", currentNodeId: null, healthCheckMinutes: 30, launchAtLogin: false, logLevel: "info", mcpEnabled: false, usageLoggingEnabled: true, lastAppliedAt: null, consentAcknowledgedAt: null },
+      settings: { schemaVersion: 1, accelerationEnabled: false, routeScope: "allowlist", autoDiscoverPublicRepos: false, discoveryConsent: false, currentNodeId: null, healthCheckMinutes: 30, launchAtLogin: false, logLevel: "info", mcpEnabled: false, usageLoggingEnabled: true, lastAppliedAt: null, consentAcknowledgedAt: null },
       nodes: [{ id: "system", name: "system", rewriteBase: "https://proxy.example/https://github.com/", enabled: true, builtIn: true, health: { status: "untested", inAutoPool: false, successCount: 0, attemptCount: 0, medianLatencyMs: null, consecutiveFailures: 0, checkedAt: null, failureReason: null } }],
       routes: [],
-      environment: { gitAvailable: true, gitPath: "/usr/bin/git", gitVersion: "git version 2.51.1", includeRegistered: false, configPath: "/tmp/gitboost.gitconfig", conflicts: 0, conflictScanError: null },
+      environment: { gitAvailable: true, routingActive: false, gitPath: "/usr/bin/git", gitVersion: "git version 2.51.1", includeRegistered: false, configPath: "/tmp/gitboost.gitconfig", conflicts: 0, conflictScanError: null },
     };
     const callbacks = new Map<number, (event: unknown) => void>();
     const listeners = new Map<string, (event: unknown) => void>();
@@ -407,10 +408,10 @@ test("node detection shows usable-node target progress", async ({ page }) => {
 test("UI issues commands in workflow order and reflects their results", async ({ page }) => {
   await page.addInitScript(() => {
     const snapshot: AppSnapshot = {
-      settings: { schemaVersion: 1, accelerationEnabled: false, routeScope: "allowlist", currentNodeId: null, healthCheckMinutes: 30, launchAtLogin: false, logLevel: "info", mcpEnabled: false, usageLoggingEnabled: true, lastAppliedAt: null as string | null, consentAcknowledgedAt: null as string | null },
+      settings: { schemaVersion: 1, accelerationEnabled: false, routeScope: "allowlist", autoDiscoverPublicRepos: false, discoveryConsent: false, currentNodeId: null, healthCheckMinutes: 30, launchAtLogin: false, logLevel: "info", mcpEnabled: false, usageLoggingEnabled: true, lastAppliedAt: null as string | null, consentAcknowledgedAt: null as string | null },
       nodes: [{ id: "verified-node", name: "Verified Node", rewriteBase: "https://proxy.integration.test/https://github.com/", enabled: true, builtIn: false, health: { status: "available", inAutoPool: true, successCount: 2, attemptCount: 2, medianLatencyMs: 25, consecutiveFailures: 0, checkedAt: "2026-08-14T00:00:00Z", failureReason: null } }],
       routes: [] as { id: string; repositoryUrl: string; createdAt: string }[],
-      environment: { gitAvailable: true, gitPath: "/usr/bin/git", gitVersion: "git version 2.51.1", includeRegistered: false, configPath: "/tmp/gitboost.gitconfig", conflicts: 0, conflictScanError: null },
+      environment: { gitAvailable: true, routingActive: false, gitPath: "/usr/bin/git", gitVersion: "git version 2.51.1", includeRegistered: false, configPath: "/tmp/gitboost.gitconfig", conflicts: 0, conflictScanError: null },
     };
     const calls: { command: string; args: Record<string, unknown> }[] = [];
     const copy = () => structuredClone(snapshot);
@@ -432,8 +433,9 @@ test("UI issues commands in workflow order and reflects their results", async ({
         }
         if (command === "get_trace2_target_conflict") return null;
         if (command === "set_acceleration") {
-          if (args.enabled && snapshot.routes.length === 0) throw new Error("仅加速清单为空，请先加入至少一个公开仓库");
+          if (args.enabled && !snapshot.settings.autoDiscoverPublicRepos && snapshot.routes.length === 0) throw new Error("仅加速清单为空，请先加入公开仓库或开启自动发现");
           snapshot.settings.accelerationEnabled = Boolean(args.enabled);
+          snapshot.environment.routingActive = Boolean(args.enabled);
           snapshot.settings.currentNodeId = args.enabled ? "verified-node" : null;
           snapshot.settings.lastAppliedAt = "2026-08-14T00:00:01Z";
           snapshot.environment.includeRegistered = true;
@@ -445,6 +447,7 @@ test("UI issues commands in workflow order and reflects their results", async ({
         }
         if (command === "restore_git_config") {
           snapshot.settings.accelerationEnabled = false;
+          snapshot.environment.routingActive = false;
           snapshot.settings.currentNodeId = null;
           snapshot.environment.includeRegistered = false;
           return copy();
@@ -459,7 +462,7 @@ test("UI issues commands in workflow order and reflects their results", async ({
   const firstConsent = page.getByRole("dialog", { name: "首次开启加速" });
   await expect(firstConsent).toBeVisible();
   await firstConsent.getByRole("button", { name: "了解并开启加速" }).click();
-  await expect(page.locator(".toast")).toContainText("仅加速清单为空，请先加入至少一个公开仓库");
+  await expect(page.locator(".toast")).toContainText("仅加速清单为空，请先加入公开仓库或开启自动发现");
   await expect(page.getByRole("heading", { name: "使用 GitHub 原地址，按需加速" })).toBeVisible();
 
   await page.getByRole("button", { name: "路由清单", exact: true }).click();
@@ -508,10 +511,10 @@ test("UI issues commands in workflow order and reflects their results", async ({
 test("Trace2 conflict asks the user to keep the existing target or switch to GitBoost", async ({ page }) => {
   await page.addInitScript(() => {
     const snapshot: AppSnapshot = {
-      settings: { schemaVersion: 1, accelerationEnabled: false, routeScope: "allowlist", currentNodeId: null, healthCheckMinutes: 30, launchAtLogin: false, logLevel: "info", mcpEnabled: false, usageLoggingEnabled: true, lastAppliedAt: null, consentAcknowledgedAt: "2026-08-14T00:00:00Z" },
+      settings: { schemaVersion: 1, accelerationEnabled: false, routeScope: "allowlist", autoDiscoverPublicRepos: false, discoveryConsent: false, currentNodeId: null, healthCheckMinutes: 30, launchAtLogin: false, logLevel: "info", mcpEnabled: false, usageLoggingEnabled: true, lastAppliedAt: null, consentAcknowledgedAt: "2026-08-14T00:00:00Z" },
       nodes: [{ id: "verified-node", name: "Verified Node", rewriteBase: "https://proxy.integration.test/https://github.com/", enabled: true, builtIn: false, health: { status: "available", inAutoPool: true, successCount: 2, attemptCount: 2, medianLatencyMs: 25, consecutiveFailures: 0, checkedAt: "2026-08-14T00:00:00Z", failureReason: null } }],
       routes: [{ id: "route-1", repositoryUrl: "https://github.com/openai/codex.git", createdAt: "2026-08-14T00:00:00Z" }],
-      environment: { gitAvailable: true, gitPath: "/usr/bin/git", gitVersion: "git version 2.51.1", includeRegistered: true, configPath: "/tmp/gitboost.gitconfig", conflicts: 0, conflictScanError: null },
+      environment: { gitAvailable: true, routingActive: false, gitPath: "/usr/bin/git", gitVersion: "git version 2.51.1", includeRegistered: true, configPath: "/tmp/gitboost.gitconfig", conflicts: 0, conflictScanError: null },
     };
     const calls: { command: string; args: Record<string, unknown> }[] = [];
     const copy = () => structuredClone(snapshot);
@@ -524,6 +527,7 @@ test("Trace2 conflict asks the user to keep the existing target or switch to Git
         if (command === "get_trace2_target_conflict") return "af_unix:stream:/Users/example/.git-ai/trace2.sock";
         if (command === "restore_git_config") {
           snapshot.settings.accelerationEnabled = false;
+          snapshot.environment.routingActive = false;
           snapshot.settings.currentNodeId = null;
           snapshot.environment.includeRegistered = false;
           snapshot.environment.trace2TargetOverridden = false;
@@ -531,6 +535,7 @@ test("Trace2 conflict asks the user to keep the existing target or switch to Git
         }
         if (command === "set_acceleration") {
           snapshot.settings.accelerationEnabled = Boolean(args.enabled);
+          snapshot.environment.routingActive = Boolean(args.enabled);
           snapshot.settings.currentNodeId = args.enabled ? "verified-node" : null;
           snapshot.environment.includeRegistered = Boolean(args.enabled);
           snapshot.environment.trace2TargetOverridden = Boolean(args.enabled && args.replaceTrace2Target);
@@ -566,10 +571,14 @@ test("Trace2 conflict asks the user to keep the existing target or switch to Git
 
 test("first acceleration enable explains the privacy boundary before running a desktop command", async ({ page }) => {
   await page.goto("/");
+  await expect(page.getByText("仅加速清单 · 自动发现")).toBeVisible();
   await page.getByRole("button", { name: "开启加速" }).click();
   const consent = page.getByRole("dialog", { name: "首次开启加速" });
   await expect(consent).toBeVisible();
   await expect(consent.getByText("第三方加速节点", { exact: false })).toBeVisible();
+  for (const text of ["自动发现已开启", "私有仓库名称", "不会使用你的 GitHub 登录凭据", "后台运行", "异常退出"]) {
+    await expect(consent).toContainText(text);
+  }
   await consent.getByRole("button", { name: "取消" }).click();
   await expect(page.getByRole("dialog", { name: "首次开启加速" })).toHaveCount(0);
   await expect(page.getByText("当前为直连", { exact: true })).toBeVisible();
@@ -682,9 +691,9 @@ test("node import keeps failures open and reports actual results", async ({ page
 
   await page.evaluate(() => {
     const snapshot: AppSnapshot = {
-      settings: { schemaVersion: 1, accelerationEnabled: false, routeScope: "allowlist", currentNodeId: null, healthCheckMinutes: 30, launchAtLogin: false, logLevel: "info", mcpEnabled: false, usageLoggingEnabled: true, lastAppliedAt: null, consentAcknowledgedAt: null },
+      settings: { schemaVersion: 1, accelerationEnabled: false, routeScope: "allowlist", autoDiscoverPublicRepos: false, discoveryConsent: false, currentNodeId: null, healthCheckMinutes: 30, launchAtLogin: false, logLevel: "info", mcpEnabled: false, usageLoggingEnabled: true, lastAppliedAt: null, consentAcknowledgedAt: null },
       nodes: [], routes: [],
-      environment: { gitAvailable: true, gitPath: "/usr/bin/git", gitVersion: "git version 2.51.1", includeRegistered: false, configPath: "/tmp/gitboost.gitconfig", conflicts: 0, conflictScanError: null },
+      environment: { gitAvailable: true, routingActive: false, gitPath: "/usr/bin/git", gitVersion: "git version 2.51.1", includeRegistered: false, configPath: "/tmp/gitboost.gitconfig", conflicts: 0, conflictScanError: null },
     };
     Object.assign(window, { __TAURI_INTERNALS__: { invoke: async (_command: string, args: { text?: string }) => {
       if (args.text?.startsWith("http://")) return { ...snapshot, imported: 0, duplicates: 0, rejected: [{ input: args.text, reason: "仅接受 HTTPS" }] };
@@ -724,14 +733,14 @@ test("route list shows full addresses and filters existing repositories", async 
       createdAt: "2026-08-13T00:00:00Z",
     }));
     const snapshot: AppSnapshot = {
-      settings: { schemaVersion: 1, accelerationEnabled: false, routeScope: "allowlist", currentNodeId: null, healthCheckMinutes: 30, launchAtLogin: false, logLevel: "info", mcpEnabled: false, usageLoggingEnabled: true, lastAppliedAt: null, consentAcknowledgedAt: null },
+      settings: { schemaVersion: 1, accelerationEnabled: false, routeScope: "allowlist", autoDiscoverPublicRepos: false, discoveryConsent: false, currentNodeId: null, healthCheckMinutes: 30, launchAtLogin: false, logLevel: "info", mcpEnabled: false, usageLoggingEnabled: true, lastAppliedAt: null, consentAcknowledgedAt: null },
       nodes: [],
       routes: [
         { id: "long", repositoryUrl, createdAt: "2026-08-13T00:00:00Z" },
         { id: "codex", repositoryUrl: "https://github.com/openai/codex.git", createdAt: "2026-08-13T00:00:00Z" },
         ...extraRoutes,
       ],
-      environment: { gitAvailable: true, gitPath: "/usr/bin/git", gitVersion: "git version 2.51.1", includeRegistered: false, configPath: "/tmp/gitboost.gitconfig", conflicts: 0, conflictScanError: null },
+      environment: { gitAvailable: true, routingActive: false, gitPath: "/usr/bin/git", gitVersion: "git version 2.51.1", includeRegistered: false, configPath: "/tmp/gitboost.gitconfig", conflicts: 0, conflictScanError: null },
     };
     Object.assign(window, { __TAURI_INTERNALS__: { invoke: async () => snapshot } });
   }, longUrl);

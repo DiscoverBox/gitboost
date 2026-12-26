@@ -1,4 +1,4 @@
-use crate::core::{AppCore, FailoverOutcome};
+use crate::core::AppCore;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -10,7 +10,6 @@ use std::{
     path::Path,
     sync::Arc,
 };
-use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -46,12 +45,12 @@ struct PendingTrace {
 }
 
 #[derive(Default)]
-struct TraceAssembler {
+pub(crate) struct TraceAssembler {
     pending: HashMap<String, PendingTrace>,
 }
 
 impl TraceAssembler {
-    fn ingest(&mut self, bytes: &[u8]) -> Option<CompletedTrace> {
+    pub(crate) fn ingest(&mut self, bytes: &[u8]) -> Option<CompletedTrace> {
         let event: TraceEnvelope = serde_json::from_slice(bytes).ok()?;
         let root = event.sid.split('/').next()?.to_string();
         let is_root = root == event.sid;
@@ -117,34 +116,33 @@ fn bind_listener(path: &Path) -> std::io::Result<Socket> {
     Ok(listener)
 }
 
-pub fn start_listener<R: Runtime>(app: AppHandle<R>) {
+pub fn start_listener(core: Arc<AppCore>, recheck: impl Fn(String) + Clone + Send + 'static) {
     std::thread::spawn(move || {
-        let socket_path = app.state::<AppCore>().trace_socket_path();
+        let socket_path = core.trace_socket_path();
         if socket_path.exists() {
             let _ = fs::remove_file(&socket_path);
         }
         let listener = match bind_listener(&socket_path) {
             Ok(listener) => listener,
             Err(error) => {
-                app.state::<AppCore>()
-                    .usage_listener_failed(&format!("Trace2 socket bind failed: {error}"));
+                core.usage_listener_failed(&format!("Trace2 socket bind failed: {error}"));
                 return;
             }
         };
         #[cfg(unix)]
         let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
-        app.state::<AppCore>().set_usage_listening(true);
+        core.set_usage_listening(true);
         let assembler = Arc::new(Mutex::new(TraceAssembler::default()));
         loop {
             let (stream, _) = match listener.accept() {
                 Ok(connection) => connection,
                 Err(error) => {
-                    app.state::<AppCore>()
-                        .usage_listener_failed(&format!("Trace2 socket accept failed: {error}"));
+                    core.usage_listener_failed(&format!("Trace2 socket accept failed: {error}"));
                     break;
                 }
             };
-            let connection_app = app.clone();
+            let core = core.clone();
+            let recheck = recheck.clone();
             let connection_assembler = Arc::clone(&assembler);
             std::thread::spawn(move || {
                 for line in BufReader::new(stream).split(b'\n') {
@@ -152,70 +150,27 @@ pub fn start_listener<R: Runtime>(app: AppHandle<R>) {
                         Ok(line) if !line.is_empty() => {
                             let completed = connection_assembler.lock().ingest(&line);
                             if let Some(completed) = completed {
-                                match connection_app
-                                    .state::<AppCore>()
-                                    .observe_git_operation(completed)
-                                {
-                                    Ok(Some(node_id)) => {
-                                        start_failed_node_recheck(connection_app.clone(), node_id)
-                                    }
+                                match core.observe_git_operation(completed) {
+                                    Ok(Some(node_id)) => recheck(node_id),
                                     Ok(None) => {}
-                                    Err(error) => {
-                                        connection_app.state::<AppCore>().usage_connection_failed(
-                                            &format!("Git operation observation failed: {error}"),
-                                        )
-                                    }
+                                    Err(error) => core.usage_connection_failed(&format!(
+                                        "Git operation observation failed: {error}"
+                                    )),
                                 }
                             }
                         }
                         Ok(_) => {}
                         Err(error) => {
-                            let _ = connection_app.state::<AppCore>().usage_connection_failed(
-                                &format!("Trace2 socket read failed: {error}"),
-                            );
+                            core.usage_connection_failed(&format!(
+                                "Trace2 socket read failed: {error}"
+                            ));
                         }
                     }
                 }
             });
         }
-        app.state::<AppCore>().set_usage_listening(false);
+        core.set_usage_listening(false);
         let _ = fs::remove_file(&socket_path);
-    });
-}
-
-fn start_failed_node_recheck<R: Runtime>(app: AppHandle<R>, node_id: String) {
-    tauri::async_runtime::spawn_blocking(move || {
-        let result = app.state::<AppCore>().recheck_failed_node(&node_id);
-        match result {
-            Ok(FailoverOutcome::Skipped) => {}
-            Ok(outcome) => {
-                if let Ok(snapshot) = app.state::<AppCore>().snapshot() {
-                    crate::refresh_tray(&app, &snapshot);
-                    let _ = app.emit("snapshot-updated", snapshot);
-                }
-                match outcome {
-                    FailoverOutcome::Switched { from, to } => {
-                        let _ = app.emit(
-                            "operation-error",
-                            format!(
-                                "线路 {from} 检测失败，已切换到 {to}。请重新执行刚才的 Git 命令。"
-                            ),
-                        );
-                    }
-                    FailoverOutcome::FellBackToDirect { from } => {
-                        let _ = app.emit(
-                            "operation-error",
-                            format!("线路 {from} 检测失败，暂无其他可用线路，已恢复 GitHub 直连。请重新执行刚才的 Git 命令。"),
-                        );
-                    }
-                    FailoverOutcome::Unconfirmed => {}
-                    FailoverOutcome::Skipped => unreachable!(),
-                }
-            }
-            Err(error) => app
-                .state::<AppCore>()
-                .usage_connection_failed(&format!("automatic failover recheck failed: {error}")),
-        }
     });
 }
 
@@ -274,9 +229,10 @@ mod tests {
         use wait_timeout::ChildExt;
 
         let directory = tempfile::tempdir().unwrap();
-        let app = tauri::test::mock_app();
-        app.manage(AppCore::new(directory.path().join("app-data")).unwrap());
-        start_listener(app.handle().clone());
+        let core = Arc::new(AppCore::new(directory.path().join("app-data")).unwrap());
+        start_listener(core.clone(), move |id| {
+            core.recheck_failed_node(&id).unwrap();
+        });
 
         let socket_path = directory.path().join("app-data/trace2.sock");
         for _ in 0..100 {

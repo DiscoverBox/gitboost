@@ -7,7 +7,7 @@ import packageMetadata from "../package.json";
 import mirrorHubNotice from "../NOTICE?raw";
 import { api, getSnapshot } from "./api";
 import type { AppSnapshot, DiagnosticReport, DownloadTarget, ImportResult, NodeEntry, NodeTestProgress, PageKey, RouteScope, UsageLogSnapshot } from "./types";
-import { currentNode, formatLatency, formatRelativeTime, friendlyError, statusLabel, statusTone, successRate } from "./utils";
+import { currentNode, formatLatency, formatRelativeTime, friendlyError, needsDiscoveryConsent, statusLabel, statusTone, successRate } from "./utils";
 
 const navItems: { key: PageKey; label: string }[] = [
   { key: "overview", label: "总览" },
@@ -78,9 +78,9 @@ function StatusDot({ status }: { status: NodeEntry["health"]["status"] }) {
   return <span className={`status-dot status-dot--${statusTone(status)}`} aria-hidden="true" />;
 }
 
-function Switch({ checked, onChange, label }: { checked: boolean; onChange: (checked: boolean) => void; label: string }) {
+function Switch({ checked, onChange, label, disabled }: { checked: boolean; onChange: (checked: boolean) => void; label: string; disabled?: boolean }) {
   return (
-    <button type="button" className={`switch ${checked ? "switch--on" : ""}`} role="switch" aria-checked={checked} aria-label={label} onClick={() => onChange(!checked)}>
+    <button type="button" className={`switch ${checked ? "switch--on" : ""}`} role="switch" aria-checked={checked} aria-label={label} disabled={disabled} onClick={() => onChange(!checked)}>
       <span />
     </button>
   );
@@ -202,8 +202,8 @@ export default function App() {
         </nav>
         <ProjectAuthor onOpen={() => openProjectLink("author")} />
         <div className="sidebar-status">
-          <div className="line-glyph" data-on={snapshot.settings.accelerationEnabled}><span /><span /><span /></div>
-          <div><strong>{snapshot.settings.accelerationEnabled ? "加速已开启" : "当前为直连"}</strong><small>{snapshot.settings.accelerationEnabled ? "自动线路" : "GitHub"}</small></div>
+          <div className="line-glyph" data-on={snapshot.environment.routingActive}><span /><span /><span /></div>
+          <div><strong>{snapshot.environment.routingActive ? "加速已开启" : snapshot.settings.accelerationEnabled ? "路由未完全生效" : "当前为直连"}</strong><small>{snapshot.settings.accelerationEnabled ? "自动线路" : "GitHub"}</small></div>
         </div>
       </aside>
       <main className="main-content">
@@ -230,8 +230,22 @@ export default function App() {
 
 type Runner = <T>(key: string, operation: () => Promise<T>, message?: string | ((result: T) => string | undefined)) => Promise<T>;
 
+function DiscoveryNotice() {
+  return (
+    <ul className="modal-intro">
+      <li>第三方节点可能获知你访问的仓库名称，包括私有仓库名称。</li>
+      <li>匿名检测不会使用你的 GitHub 登录凭据。</li>
+      <li>自动发现需要 GitBoost 在后台运行。</li>
+      <li>应用异常退出后，可能需要重新启动 GitBoost 恢复 Git 访问。</li>
+    </ul>
+  );
+}
+
 function Overview({ snapshot, busy, nodeTestProgress, nodeTestRunning, run, go }: { snapshot: AppSnapshot; busy: string | null; nodeTestProgress: NodeTestProgress | null; nodeTestRunning: boolean; run: Runner; go: (page: PageKey) => void }) {
+  const global = snapshot.settings.routeScope === "global";
+  const discovery = !global && snapshot.settings.autoDiscoverPublicRepos;
   const node = currentNode(snapshot.nodes, snapshot.settings.currentNodeId);
+  const active = snapshot.environment.routingActive;
   const usable = snapshot.nodes.filter((item) => item.enabled && item.health.inAutoPool && ["available", "slow"].includes(item.health.status));
   const lineOptions = [
     { value: "automatic", label: "自动选择" },
@@ -244,8 +258,8 @@ function Overview({ snapshot, busy, nodeTestProgress, nodeTestRunning, run, go }
     if (target) setTrace2Choice({ target, key, message });
     else apply(key, true, message);
   }).catch(() => undefined);
-  // 隐私确认由后端持久化（consentAcknowledgedAt），开启加速的所有入口（含托盘）统一强制；确认一次后保持一键开关
-  const enableWithConsent = (proceed: () => void) => (snapshot.settings.consentAcknowledgedAt ? proceed() : setConsent(() => proceed));
+  const confirmed = snapshot.settings.consentAcknowledgedAt && !needsDiscoveryConsent(snapshot.settings, snapshot.settings.routeScope);
+  const enableWithConsent = (proceed: () => void) => (confirmed ? proceed() : setConsent(() => proceed));
   const toggle = () => {
     if (snapshot.settings.accelerationEnabled) apply("toggle", false, "已恢复 GitHub 直连");
     else enableWithConsent(() => requestEnable("toggle", "加速配置已写入并验证"));
@@ -256,15 +270,15 @@ function Overview({ snapshot, busy, nodeTestProgress, nodeTestRunning, run, go }
   };
   return (
     <div className="page">
-      <PageHeader eyebrow="运行状态" title={snapshot.settings.accelerationEnabled ? "读取线路已接入" : "使用 GitHub 原地址，按需加速"} description="GitBoost 只改写公开仓库的读取地址；仓库中保存的 origin 保持不变。" actions={<Button tone={snapshot.settings.accelerationEnabled ? "secondary" : "primary"} busy={busy === "toggle"} disabled={busy === "line-mode"} onClick={toggle}>{snapshot.settings.accelerationEnabled ? "关闭加速" : "开启加速"}</Button>} />
+      <PageHeader eyebrow="运行状态" title={active ? "读取线路已接入" : snapshot.settings.accelerationEnabled ? "路由未完全生效" : "使用 GitHub 原地址，按需加速"} description="GitBoost 改写 GitHub HTTPS 读取地址，仓库中保存的 origin 保持不变。" actions={<Button tone={snapshot.settings.accelerationEnabled ? "secondary" : "primary"} busy={busy === "toggle"} disabled={busy === "line-mode"} onClick={toggle}>{snapshot.settings.accelerationEnabled ? "关闭加速" : "开启加速"}</Button>} />
 
       <section className="status-board">
         <div className="status-primary">
-          <div className={`status-ring ${snapshot.settings.accelerationEnabled ? "is-on" : ""}`}><span /></div>
-          <div><span className="label">Git 配置</span><strong>{snapshot.settings.accelerationEnabled ? "已生效" : "未接入"}</strong><p>{snapshot.environment.includeRegistered ? "独立配置已注册" : "首次开启时注册独立配置"}</p></div>
+          <div className={`status-ring ${active ? "is-on" : ""}`}><span /></div>
+          <div><span className="label">Git 配置</span><strong>{active ? "已生效" : snapshot.settings.accelerationEnabled ? "未完全生效" : "未接入"}</strong><p>{snapshot.environment.includeRegistered ? "独立配置已注册" : "首次开启时注册独立配置"}</p></div>
         </div>
         <dl className="status-facts">
-          <div><dt>路由范围</dt><dd>{snapshot.settings.routeScope === "allowlist" ? "仅加速清单" : "全局加速"}</dd></div>
+          <div><dt>路由范围</dt><dd>{global ? "全局加速" : discovery ? "仅加速清单 · 自动发现" : "仅加速清单"}</dd></div>
           <div><dt>线路模式</dt><dd>{snapshot.settings.accelerationEnabled ? "自动选择" : "GitHub 直连"}</dd></div>
           <div><dt>连接质量</dt><dd>{node ? `${statusLabel[node.health.status]} · ${formatLatency(node.health.medianLatencyMs)}` : "尚未选路"}</dd></div>
           <div><dt>最近检测</dt><dd>{node ? formatRelativeTime(node.health.checkedAt) : "尚未检测"}</dd></div>
@@ -272,6 +286,7 @@ function Overview({ snapshot, busy, nodeTestProgress, nodeTestRunning, run, go }
       </section>
 
       {!snapshot.environment.gitAvailable && <div className="notice notice--danger"><strong>未检测到系统 Git</strong><p>请先安装 Git（Windows 推荐 Git for Windows），然后再开启加速。</p></div>}
+      {discovery && snapshot.environment.discoveryWarning && <div className="notice notice--warning"><strong>自动发现公开仓库</strong><p>{snapshot.environment.discoveryWarning}</p></div>}
       {snapshot.environment.trace2TargetOverridden && <div className="notice notice--danger"><strong>GitBoost 的 Trace2 接入已失效</strong><p>其他工具覆盖了当前 target，自动故障切换和使用日志无法工作。</p><Button tone="quiet" busy={busy === "trace2-restore"} onClick={() => apply("trace2-restore", false, "已关闭加速并恢复现有 Trace2")}>恢复现有 Trace2</Button></div>}
       {snapshot.environment.conflictScanError ? <div className="notice notice--danger"><strong>URL 重写冲突检查失败</strong><p>{snapshot.environment.conflictScanError}</p><Button tone="quiet" onClick={() => go("diagnostics")}>查看诊断</Button></div> : snapshot.environment.conflicts > 0 && <div className="notice notice--warning"><strong>发现 {snapshot.environment.conflicts} 条 URL 重写冲突</strong><p>GitBoost 不会覆盖它们。请先到环境诊断查看来源。</p><Button tone="quiet" onClick={() => go("diagnostics")}>查看诊断</Button></div>}
       {!usable.length && <div className="notice"><strong>自动线路池中还没有可用线路</strong><p>系统线路和自定义节点都必须先通过真实 Git 检测。</p><Button tone="quiet" busy={busy === "test-all" || nodeTestRunning} busyLabel={nodeTestProgress ? `可用 ${nodeTestProgress.completed}/${nodeTestProgress.total}` : undefined} onClick={() => run("test-all", api.testAllNodes, "线路检测完成").catch(() => undefined)}>立即检测</Button></div>}
@@ -285,11 +300,15 @@ function Overview({ snapshot, busy, nodeTestProgress, nodeTestRunning, run, go }
         </div>
       </section>
 
-      <footer className="page-footnote">应用退出后，最后一次成功写入的 Git 配置仍会生效。第三方节点可看到被访问的公开仓库路径和传输内容。</footer>
+      <footer className="page-footnote">{discovery ? "自动发现需要 GitBoost 在后台运行。正常退出后只保留手动清单规则。第三方节点可能获知私有仓库名称。" : "应用退出后，最后一次成功写入的 Git 配置仍会生效。第三方节点可看到所加速仓库的路径和传输内容。"}</footer>
       {consent && (
         <Modal title="首次开启加速" onClose={() => setConsent(null)}>
           <div className="modal-body">
-            <p className="modal-intro">开启后，{snapshot.settings.routeScope === "allowlist" ? "清单内公开仓库" : "所有 GitHub HTTPS 仓库"}的读取流量将经过第三方加速节点，节点可以看到被访问的仓库路径和传输内容。</p>
+            <p className="modal-intro">开启后，{global ? "所有 GitHub HTTPS 仓库" : discovery ? "清单内仓库和自动发现的可匿名读取仓库" : "清单内公开仓库"}的读取流量将经过第三方加速节点，节点可以看到被访问的仓库路径和传输内容。</p>
+            {discovery && <>
+              <p className="modal-intro">自动发现已开启，GitBoost 会通过当前节点匿名检测清单外的仓库。你可以在「路由清单」中关闭此功能。</p>
+              <DiscoveryNotice />
+            </>}
             <p className="modal-intro">仓库中保存的 origin 保持不变，push 仍直连 GitHub。</p>
           </div>
           <footer className="modal-footer"><span /><Button onClick={() => setConsent(null)}>取消</Button><Button tone="primary" onClick={() => { const proceed = consent; setConsent(null); if (proceed) run("consent", api.acknowledgeConsent).then(proceed).catch(() => undefined); }}>了解并开启加速</Button></footer>
@@ -405,6 +424,24 @@ function Routes({ snapshot, busy, run }: { snapshot: AppSnapshot; busy: string |
   const [query, setQuery] = useState("");
   const [routePage, setRoutePage] = useState(1);
   const global = snapshot.settings.routeScope === "global";
+  const discovery = snapshot.settings.autoDiscoverPublicRepos;
+  const [confirmDiscovery, setConfirmDiscovery] = useState(false);
+  const changeScope = (scope: RouteScope, confirm = false) => {
+    if (!confirm && snapshot.settings.accelerationEnabled && needsDiscoveryConsent(snapshot.settings, scope)) {
+      setConfirmDiscovery(true);
+      return;
+    }
+    setConfirmDiscovery(false);
+    run("route-scope", () => api.setRouteScope(scope, confirm), "路由范围已更新").catch(() => undefined);
+  };
+  const setDiscovery = (enabled: boolean) => {
+    setConfirmDiscovery(false);
+    run("discovery", () => api.setAutoDiscoverPublicRepos(enabled), (next) => {
+      if (enabled) return next.settings.accelerationEnabled ? "自动发现已开启" : "已启用自动发现，开启加速后生效";
+      return snapshot.settings.accelerationEnabled && !next.settings.accelerationEnabled
+        ? "手动清单为空，已关闭自动发现和加速" : "自动发现已关闭";
+    }).catch(() => undefined);
+  };
   const normalizedQuery = query.trim().toLowerCase();
   const visibleRoutes = snapshot.routes.filter((route) => route.repositoryUrl.toLowerCase().includes(normalizedQuery));
   const routePageCount = Math.max(1, Math.ceil(visibleRoutes.length / routesPerPage));
@@ -413,8 +450,25 @@ function Routes({ snapshot, busy, run }: { snapshot: AppSnapshot; busy: string |
   useEffect(() => setRoutePage((page) => Math.min(page, routePageCount)), [routePageCount]);
   return (
     <div className="page">
-      <PageHeader eyebrow="安全边界" title="路由清单" description={global ? "所有 GitHub HTTPS 仓库读取都会经过当前加速节点。" : "只有清单中的公开仓库会走外部节点。"} />
-      <section className="scope-picker"><div><strong>路由范围</strong><p>访问私有仓库或不确定时，建议仅加速清单。</p></div><Segmented<RouteScope> value={snapshot.settings.routeScope} options={[{ value: "allowlist", label: "仅加速清单" }, { value: "global", label: "全局加速" }]} onChange={(scope) => run("route-scope", () => api.setRouteScope(scope), "路由范围已更新").catch(() => undefined)} /></section>
+      <PageHeader eyebrow="安全边界" title="路由清单" description={global ? "所有 GitHub HTTPS 仓库读取都会经过当前加速节点。" : discovery ? "清单内仓库优先使用加速线路。自动发现需要 GitBoost 在后台运行。" : "只有清单中的公开仓库会走外部节点。"} />
+      <section className="scope-picker"><div><strong>路由范围</strong><p>{!global && discovery ? "第三方节点可能获知私有仓库名称。" : "如需隐藏私有仓库名称，请选择仅加速清单并关闭自动发现。"}</p></div><Segmented<RouteScope> disabled={!!busy} value={snapshot.settings.routeScope} options={[{ value: "allowlist", label: "仅加速清单" }, { value: "global", label: "全局加速" }]} onChange={changeScope} /></section>
+      {!global && (
+        <section className="scope-picker">
+          <div><strong>自动发现公开仓库</strong><p>自动检测清单外的仓库，匿名可读取时使用加速线路，否则回落 GitHub 直连。</p></div>
+          <Switch label="自动发现公开仓库" checked={discovery} disabled={!!busy} onChange={(enabled) => enabled ? setConfirmDiscovery(true) : setDiscovery(false)} />
+        </section>
+      )}
+      {!global && discovery && snapshot.environment.discoveryWarning && <div className="notice notice--warning">{snapshot.environment.discoveryWarning}</div>}
+      {confirmDiscovery && (
+        <Modal title="开启自动发现公开仓库？" onClose={() => setConfirmDiscovery(false)}>
+          <div className="modal-body">
+            <p className="modal-intro">GitBoost 将通过第三方加速节点匿名检测仓库是否可以读取。</p>
+            <DiscoveryNotice />
+            {snapshot.environment.discoveryWarning && <p className="modal-intro">{snapshot.environment.discoveryWarning}</p>}
+          </div>
+          <footer className="modal-footer"><span /><Button onClick={() => setConfirmDiscovery(false)}>取消</Button><Button tone="primary" onClick={() => global ? changeScope("allowlist", true) : setDiscovery(true)}>了解并开启</Button></footer>
+        </Modal>
+      )}
       {global ? <div className="notice notice--warning"><strong>全局加速不会使用项目清单</strong><p>Git 无法自动区分公开和私有仓库，所有 GitHub HTTPS 读取都会经过当前节点。</p></div> :
         <section className="section-block route-editor">
           <div className="section-title"><div><h2>公开加速仓库</h2><p>输入 owner/repository，或完整的 GitHub HTTPS 地址；可带或不带 .git。</p></div></div>
@@ -422,7 +476,7 @@ function Routes({ snapshot, busy, run }: { snapshot: AppSnapshot; busy: string |
           <div className="route-list-toolbar"><div className="route-list-summary"><strong>已添加仓库</strong><span>{normalizedQuery ? `${visibleRoutes.length} / ${snapshot.routes.length} 个` : `${snapshot.routes.length} 个`}</span></div>{snapshot.routes.length > 0 && <div className="route-search"><input type="search" value={query} onChange={(event) => { setQuery(event.target.value); setRoutePage(1); }} placeholder="搜索仓库地址" aria-label="搜索已添加仓库" /></div>}</div>
           <div className="route-list">
             {pagedRoutes.map((route) => <div key={route.id}><div><code>{route.repositoryUrl}</code></div><Button tone="quiet" onClick={() => run("delete-route", () => api.deleteRoute(route.id), "路由已删除").catch(() => undefined)}>删除</Button></div>)}
-            {!snapshot.routes.length && <div className="empty-state compact"><strong>清单为空</strong><p>添加需要加速的公开仓库后即可启用。</p></div>}
+            {!snapshot.routes.length && <div className="empty-state compact"><strong>清单为空</strong><p>{discovery ? "自动发现已开启，无需手动添加仓库。" : "添加公开仓库或开启自动发现后即可启用加速。"}</p></div>}
             {snapshot.routes.length > 0 && !visibleRoutes.length && <div className="empty-state compact"><strong>没有匹配的仓库</strong><p>换个关键词试试。</p></div>}
           </div>
           {routePageCount > 1 && <nav className="route-pagination" aria-label="仓库列表分页"><Button disabled={currentRoutePage === 1} onClick={() => setRoutePage((page) => page - 1)}>上一页</Button><span aria-live="polite">第 {currentRoutePage} / {routePageCount} 页</span><Button disabled={currentRoutePage === routePageCount} onClick={() => setRoutePage((page) => page + 1)}>下一页</Button></nav>}
@@ -535,7 +589,7 @@ function UsageLogs({ snapshot, busy, run }: { snapshot: AppSnapshot; busy: strin
         <div><small>本机记录</small><strong>{usage ? `${usage.events.length} 条` : "读取中…"}</strong></div>
         <Switch label="记录 Git 使用" checked={usage?.enabled ?? snapshot.settings.usageLoggingEnabled} onChange={(enabled) => run("usage-toggle", () => api.setUsageLogging(enabled), enabled ? "使用日志已开启" : "使用日志已关闭").then(load).catch(() => undefined)} />
       </section>
-      <div className="audit-note"><strong>只保存脱敏结果</strong><span>不保存原始命令、Token、用户名、查询参数或环境变量。GitBoost 自己的节点检测不会出现在这里。</span></div>
+      <div className="audit-note"><strong>只保存脱敏结果</strong><span>不保存原始命令、Token、用户名、查询参数或环境变量。节点检测和自动发现的重定向请求不会出现在这里。</span></div>
       <section className="usage-table">
         <div className="usage-grid usage-head"><span>时间</span><span>操作 / 仓库</span><span>实际线路</span><span>结果</span><span>耗时</span></div>
         {usage?.events.map((event) => (
