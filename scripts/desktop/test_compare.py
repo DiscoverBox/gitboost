@@ -12,6 +12,8 @@ class Measurements(unittest.TestCase):
             def children(self, recursive):
                 self.assert_recursive = recursive
                 return [Process(2)]
+            def create_time(self):
+                return self.pid
             def name(self):
                 return 'Worker'
             def memory_info(self):

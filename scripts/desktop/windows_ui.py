@@ -82,7 +82,9 @@ def click(pid, x, y):
     if ui.GetForegroundWindow() != handle.value:
         raise RuntimeError('app is not in the foreground')
     scale = ui.GetDpiForWindow(handle) / 96
-    pt = w.POINT(round(x * scale), round((y - 29) * scale))
+    r = w.RECT()
+    ui.GetClientRect(handle, c.byref(r))
+    pt = w.POINT((r.right if x < 0 else 0) + round(x * scale), round((y - 29) * scale))
     if not ui.ClientToScreen(handle, c.byref(pt)):
         raise c.WinError()
     ui.SetCursorPos(pt.x, pt.y)
@@ -122,3 +124,13 @@ def cleanup(name, exe):
 
 def diagnosis(pid):
     return [row[1:] for row in windows(pid)]
+
+def focus(pid):
+    ui.SetForegroundWindow(visible(pid)[0])
+    time.sleep(.4)
+
+
+def capture(pid, tag):
+    from PIL import ImageGrab
+    from pathlib import Path
+    ImageGrab.grab(window=visible(pid)[0].value).save(Path(__file__).resolve().parents[2] / f'{tag}.png')

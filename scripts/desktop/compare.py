@@ -42,6 +42,9 @@ def sample(proc, baseline):
     for pid in [proc.pid, *sorted(descendants | extras)]:
         try:
             p = psutil.Process(pid)
+            # Only count the cohort of WebKit helpers started with this app.
+            if pid in extras and p.create_time() - proc.create_time() > 8:
+                continue
             mem = p.memory_info()
             parts[pid] = dict(name=p.name(), rss=mem.rss,
                               private=getattr(mem, 'private', None), xpc=pid in extras)
@@ -83,13 +86,30 @@ def stop(proc):
             proc.wait(5)
 
 
+def screen(pid, tag):
+    print(tag, ui.diagnosis(pid), flush=True)
+    try:
+        ui.capture(pid, tag)
+    except Exception as error:
+        print("Screenshot unavailable:", error)
+
+
+def toggle(pid, name, expected):
+    ui.focus(pid)
+    ui.click(pid, 60, 340)
+    time.sleep(1)
+    screen(pid, name + ('-enable' if expected else '-disable'))
+    ui.click(pid, -76, 279)
+    time.sleep(1.5)
+    if bool(ui.startup(name)) != expected:
+        screen(pid, name + '-unexpected')
+    wait_for(lambda: bool(ui.startup(name)) == expected, 'login switch')
+
+
 def login_check(proc, name, exe, result):
     """Use the settings switch, verify the OS entry and actually run its command."""
     pid = proc.pid
-    ui.click(pid, 60, 340)
-    time.sleep(1)
-    ui.click(pid, 1024, 279)
-    wait_for(lambda: ui.startup(name), 'login registration')
+    toggle(pid, name, True)
     result['registered'] = ui.verify_startup(name, exe)
     stop(proc)
     time.sleep(1)
@@ -102,10 +122,7 @@ def login_check(proc, name, exe, result):
         ui.tray_click(restarted.pid)
         wait_for(lambda: check(restarted, True), 'startup tray click')
         time.sleep(2)
-        ui.click(restarted.pid, 60, 340)
-        time.sleep(1)
-        ui.click(restarted.pid, 1024, 279)
-        wait_for(lambda: not ui.startup(name), 'login removal')
+        toggle(restarted.pid, name, False)
         result['unregistered'] = True
     finally:
         stop(restarted)
@@ -147,6 +164,8 @@ def compare(iced, report):
             time.sleep(2)
             if cycle in (1, 10):
                 measure(proc, baseline, report, f'open{cycle}')
+            if cycle == 1:
+                screen(pid, name + '-first')
             ui.close(pid)
             wait_for(lambda: check(proc, False), 'close to tray')
             time.sleep(1)

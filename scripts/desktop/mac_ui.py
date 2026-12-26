@@ -47,17 +47,32 @@ def escape():
 
 
 def click(pid, x, y):
+    # NSRunningApplication.isActive can be stale without an AppKit run loop.
+    # Check the actual frontmost window at the target point before posting.
+    b = visible(pid)[0]
+    px = b['X'] + (b['Width'] + x if x < 0 else x)
+    py = b['Y'] + y
+    for w in q.CGWindowListCopyWindowInfo(q.kCGWindowListOptionOnScreenOnly, q.kCGNullWindowID):
+        r = w['kCGWindowBounds']
+        if (r['X'] <= px < r['X'] + r['Width'] and r['Y'] <= py < r['Y'] + r['Height']
+                and w.get('kCGWindowAlpha', 1) > 0 and w['kCGWindowLayer'] >= 0):
+            if w['kCGWindowOwnerPID'] != pid:
+                raise RuntimeError(f'click obstructed at {px}, {py} in {b}')
+            mouse(px, py)
+            return
+    raise RuntimeError(f'point outside desktop: {px}, {py} in {b}')
+
+
+def focus(pid):
     app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
     app.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
     time.sleep(.4)
-    if not app.isActive():
-        raise RuntimeError('app is not in the foreground')
-    b = visible(pid)[0]
-    mouse(b['X'] + x, b['Y'] + y)
+    click(pid, 380, 89)
+    time.sleep(.4)
 
 
 def close(pid):
-    click(pid, 14, 16)
+    click(pid, 14, 15)
 
 
 def agent(name):
@@ -103,3 +118,11 @@ def cleanup(name, exe):
 
 def diagnosis(pid):
     return dict(windows=windows(pid), canPostEvents=bool(q.CGPreflightPostEventAccess()))
+
+
+def capture(pid, tag):
+    for w in q.CGWindowListCopyWindowInfo(q.kCGWindowListOptionOnScreenOnly, q.kCGNullWindowID):
+        if w['kCGWindowOwnerPID'] == pid and w['kCGWindowLayer'] == 0 and w['kCGWindowBounds']['Width'] > 800:
+            path = Path(__file__).resolve().parents[2] / f'{tag}.png'
+            subprocess.run(['screencapture', '-x', '-o', '-l', str(w['kCGWindowNumber']), str(path)], timeout=8)
+            break
