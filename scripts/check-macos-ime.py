@@ -55,11 +55,23 @@ def key(pid, code, flags=0):
                  and w['kCGWindowBounds']['Height'] >= 500)
     if front['kCGWindowOwnerPID'] != pid:
         raise RuntimeError('app not in foreground')
-    for down in (True, False):
-        event = q.CGEventCreateKeyboardEvent(None, code, down)
-        q.CGEventSetFlags(event, flags)
+    def post(keycode, down, mask):
+        event = q.CGEventCreateKeyboardEvent(None, keycode, down)
+        q.CGEventSetFlags(event, mask)
         q.CGEventPost(q.kCGHIDEventTap, event)
-        time.sleep(.12)
+        time.sleep(.09)
+
+    # macOS handles input-source shortcuts globally. A space event carrying
+    # a Control flag alone does not send the modifier press and release.
+    modifier = 59 if flags == q.kCGEventFlagMaskControl else 55
+    if flags:
+        post(modifier, True, flags)
+    try:
+        post(code, True, flags)
+        post(code, False, flags)
+    finally:
+        if flags:
+            post(modifier, False, 0)
 
 
 def run(tmp):
@@ -104,11 +116,25 @@ def run(tmp):
                         inset = 22 if width <= 948 else 34 if width <= 1080 else 54
                         ui.click(pid, -inset - 28, 590)
                         time.sleep(1)
-                    key(pid, 0, q.kCGEventFlagMaskCommand)
+                    initial = source()
+                    method = 'preselected'
                     if mode == 'switch':
-                        source(PINYIN)
-                    time.sleep(2)
+                        assert initial == original
+                        method = 'Control+Space'
+                        key(pid, 49, q.kCGEventFlagMaskControl)
+                        time.sleep(2)
+                        if source() != PINYIN:
+                            # Some runner images disable the global shortcut.
+                            method = 'TIS + reactivate window'
+                            source(PINYIN)
+                            target = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+                            target.hide()
+                            time.sleep(.7)
+                            target.unhide()
+                            target.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
+                            time.sleep(2)
                     current = source()
+                    key(pid, 0, q.kCGEventFlagMaskCommand)
                     for code in (6, 4, 31, 45, 5, 13, 14, 45):
                         key(pid, code)
                     time.sleep(1)
@@ -125,7 +151,7 @@ def run(tmp):
                         time.sleep(2)
                         ui.capture(pid, tag+'-saved')
                         value = json.loads(nodes.read_bytes())[0]['name']
-                    result = dict(mode=mode, app=app, source=current, value=value,
+                    result = dict(mode=mode, app=app, method=method, initial=initial, source=current, value=value,
                                   passed=current == PINYIN and value == '中文')
                     print(result, flush=True)
                     results.append(result)
