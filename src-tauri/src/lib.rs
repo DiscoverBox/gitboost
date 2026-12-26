@@ -646,13 +646,22 @@ pub fn run() {
     #[cfg(target_os = "macos")]
     let autostart = autostart.macos_launcher(MacosLauncher::LaunchAgent);
 
+    let show_on_start = Arc::new(AtomicBool::new(!background_launch));
     let builder = tauri::Builder::default();
     #[cfg(target_os = "windows")]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _| {
-        if !is_background_launch(args.into_iter().map(OsString::from)) {
-            reveal_main(app);
-        }
-    }));
+    let builder = {
+        let requested = Arc::clone(&show_on_start);
+        builder.plugin(tauri_plugin_single_instance::init(move |app, args, _| {
+            if !is_background_launch(args.into_iter().map(OsString::from)) {
+                // WebView2 pumps Windows messages before Tauri registers the
+                // main window. Setup must also honor a launch received then.
+                requested.store(true, Ordering::Release);
+                if app.try_state::<AppCore>().is_some() {
+                    reveal_main(app);
+                }
+            }
+        }))
+    };
     let app = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(autostart.build())
@@ -694,7 +703,7 @@ pub fn run() {
             if app.autolaunch().is_enabled().unwrap_or(false) {
                 let _ = app.autolaunch().enable();
             }
-            if !background_launch {
+            if show_on_start.load(Ordering::Acquire) {
                 reveal_main(app.handle());
             }
             Ok(())

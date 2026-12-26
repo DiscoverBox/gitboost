@@ -43,8 +43,9 @@ function Wait-GitBoostWindow([bool]$Visible) {
 }
 
 function Start-SecondGitBoost([bool]$Background) {
-    $options = @{ FilePath = $Executable; PassThru = $true }
+    $options = @{ FilePath = $Executable; PassThru = $true; NoNewWindow = $true }
     if ($Background) { $options.ArgumentList = '--background' }
+    Write-Host "Starting second process with background flag $Background"
     $child = Start-Process @options
     if (!$child.WaitForExit(20000)) {
         $child.Kill()
@@ -55,7 +56,7 @@ function Start-SecondGitBoost([bool]$Background) {
 
 $env:GIT_CONFIG_GLOBAL = Join-Path $env:RUNNER_TEMP 'relaunch.gitconfig'
 $env:GIT_CONFIG_NOSYSTEM = '1'
-$owner = Start-Process -FilePath $Executable -ArgumentList '--background' -PassThru
+$owner = Start-Process -FilePath $Executable -ArgumentList '--background' -PassThru -NoNewWindow
 try {
     $original = Wait-GitBoostWindow $false
     Start-SecondGitBoost $true
