@@ -34,11 +34,12 @@ function Wait-GitBoostWindow([bool]$Visible) {
         if ($owner.HasExited) { throw "Original process exited with code $($owner.ExitCode)" }
         $window = [GitBoostWindow]::Find($owner.Id)
         if ($window -ne [IntPtr]::Zero -and [GitBoostWindow]::IsWindowVisible($window) -eq $Visible) {
+            Write-Host "Verified window $window on PID $($owner.Id) with visibility $Visible"
             return $window
         }
         Start-Sleep -Milliseconds 100
     } while ([DateTime]::UtcNow -lt $deadline)
-    throw "Timed out waiting for window visibility $Visible on PID $($owner.Id)"
+    throw "Timed out waiting for visibility $Visible on PID $($owner.Id), last window $window"
 }
 
 function Start-SecondGitBoost([bool]$Background) {

@@ -417,7 +417,8 @@ impl AppCore {
                 != Some(expected_trace2_target.as_str());
         let registered = git::include_registered(&self.paths.gitconfig);
         let port = self.router.lock().as_ref().map(|router| router.port);
-        let check = if settings.discovery_requested() {
+        // The opt-in dialog needs the header warning before discovery is enabled.
+        let check = if settings.route_scope == RouteScope::Allowlist {
             git::check_discovery_environment(port)
         } else {
             Ok(None)
@@ -860,7 +861,21 @@ impl AppCore {
         self.node_entries()
     }
 
-    pub fn needs_background_node_discovery(&self) -> Result<bool, String> {
+    pub fn health_check_due(
+        &self,
+        elapsed: Duration,
+        initial_discovery_pending: bool,
+    ) -> Result<bool, String> {
+        let minutes = self.settings()?.health_check_minutes;
+        if minutes == 0 {
+            return Ok(false);
+        }
+        if elapsed >= Duration::from_secs(u64::from(minutes) * 60) {
+            return Ok(true);
+        }
+        if !initial_discovery_pending {
+            return Ok(false);
+        }
         let health = self.health()?;
         Ok(self
             .nodes()?
@@ -3339,6 +3354,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn health_schedule_and_usage_refresh_do_not_spawn_git() {
+        if rerun_with_isolated_git(
+            "core::tests::health_schedule_and_usage_refresh_do_not_spawn_git",
+            "GITBOOST_POLL_CHILD",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let core = AppCore::new(dir.path().to_owned()).unwrap();
+        let perf = dir.path().join("git.perf");
+        assert!(std::process::Command::new("git")
+            .args(["config", "--global", "trace2.perfTarget"])
+            .arg(&perf)
+            .status()
+            .unwrap()
+            .success());
+        // Establish that this Git installation records real configuration reads.
+        core.snapshot().unwrap();
+        let size = || fs::metadata(&perf).unwrap().len();
+        let before = size();
+        assert!(before > 0);
+        let hour = 3600;
+        assert!(!core
+            .health_check_due(Duration::from_secs(6 * hour), false)
+            .unwrap());
+        assert!(core
+            .health_check_due(Duration::from_secs(24 * hour), false)
+            .unwrap());
+        assert!(core
+            .health_check_due(Duration::from_secs(60), true)
+            .unwrap());
+        assert!(core.usage_log().unwrap().enabled);
+        assert_eq!(size(), before);
+        core.update_settings(0, "info").unwrap();
+        let before = size();
+        assert!(!core
+            .health_check_due(Duration::from_secs(24 * hour), true)
+            .unwrap());
+        assert_eq!(size(), before);
+    }
+
+    #[test]
     fn legacy_allowlist_consent_does_not_authorize_discovery() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().to_owned();
@@ -3550,6 +3607,17 @@ pub(crate) mod tests {
             "[http \"https://github.com/\"]\nextraHeader = X-Key: private-value\n",
         )
         .unwrap();
+        settings.auto_discover_public_repos = false;
+        atomic_write_json(&core.paths.settings, &settings).unwrap();
+        assert!(core
+            .snapshot()
+            .unwrap()
+            .environment
+            .discovery_warning
+            .unwrap()
+            .contains("私有仓库认证"));
+        settings.auto_discover_public_repos = true;
+        atomic_write_json(&core.paths.settings, &settings).unwrap();
         atomic_write(&core.paths.gitconfig, stale.as_bytes()).unwrap();
         core.refresh_registered_configuration().unwrap();
         assert!(core

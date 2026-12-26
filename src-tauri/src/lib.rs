@@ -493,11 +493,9 @@ fn install_tray(app: &tauri::App) -> tauri::Result<()> {
             "quit" => app.exit(0),
             "toggle" => {
                 let core = app.state::<AppCore>();
-                let current_enabled = core
-                    .settings()
-                    .map(|settings| settings.acceleration_enabled)
-                    .unwrap_or(false);
-                match core.set_acceleration(!current_enabled, false) {
+                match core.settings().and_then(|settings| {
+                    core.set_acceleration(!settings.acceleration_enabled, false)
+                }) {
                     Ok(state) => {
                         refresh_tray(app, &state);
                         let _ = app.emit("snapshot-updated", state);
@@ -582,14 +580,10 @@ fn start_health_monitor(app: tauri::AppHandle) {
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
             let core = app.state::<AppCore>();
-            let Ok(settings) = core.settings() else {
-                continue;
-            };
-            let minutes = settings.health_check_minutes;
-            let needs_initial_discovery = minutes != 0
-                && initial_discovery_pending
-                && core.needs_background_node_discovery().unwrap_or(false);
-            if !health_check_due(minutes, last_check.elapsed(), needs_initial_discovery) {
+            if !core
+                .health_check_due(last_check.elapsed(), initial_discovery_pending)
+                .unwrap_or(false)
+            {
                 continue;
             }
             let handle = app.clone();
@@ -642,11 +636,6 @@ fn start_system_node_monitor(app: tauri::AppHandle) {
     });
 }
 
-fn health_check_due(minutes: u32, elapsed: Duration, needs_initial_discovery: bool) -> bool {
-    minutes != 0
-        && (needs_initial_discovery || elapsed >= Duration::from_secs(u64::from(minutes) * 60))
-}
-
 fn is_background_launch(args: impl IntoIterator<Item = OsString>) -> bool {
     args.into_iter().any(|arg| arg == "--background")
 }
@@ -679,15 +668,11 @@ pub fn run() {
                 return Ok(());
             };
             let handle = app.handle().clone();
-            core.on_probe_failure = Some(Arc::new(move |id| {
-                start_failed_node_recheck(handle.clone(), id)
-            }));
+            let recheck = move |id| start_failed_node_recheck(handle.clone(), id);
+            core.on_probe_failure = Some(Arc::new(recheck.clone()));
             app.manage(Arc::new(core));
             app.manage(Arc::new(mcp::McpServer::default()));
-            let handle = app.handle().clone();
-            usage::start_listener(app.state::<AppCore>().inner().clone(), move |node| {
-                start_failed_node_recheck(handle.clone(), node);
-            });
+            usage::start_listener(app.state::<AppCore>().inner().clone(), recheck);
             if let Err(error) = app.state::<AppCore>().refresh_registered_configuration() {
                 app.state::<AppCore>().configuration_refresh_failed(&error);
             }
@@ -780,12 +765,11 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        health_check_due, is_background_launch, project_link, run_node_test, should_reveal_main,
-        tray_labels, CommandError,
+        is_background_launch, project_link, run_node_test, should_reveal_main, tray_labels,
+        CommandError,
     };
     use crate::models::{HealthSummary, NodeDefinition, NodeEntry, Settings};
     use std::ffi::OsString;
-    use std::time::Duration;
     use tauri::tray::{MouseButton, MouseButtonState};
 
     #[test]
@@ -894,21 +878,5 @@ mod tests {
             "https://github.com/mihsian77/MirrorHub"
         );
         assert!(project_link("other").is_err());
-    }
-
-    #[test]
-    fn health_check_schedule_honors_interval_and_disabled_setting() {
-        assert!(!health_check_due(0, Duration::from_secs(86_400), true));
-        assert!(!health_check_due(
-            24 * 60,
-            Duration::from_secs(6 * 60 * 60),
-            false
-        ));
-        assert!(health_check_due(
-            8 * 60,
-            Duration::from_secs(8 * 60 * 60),
-            false
-        ));
-        assert!(health_check_due(24 * 60, Duration::from_secs(60), true));
     }
 }

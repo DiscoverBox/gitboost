@@ -4,6 +4,7 @@
     "windows": [
       {
         "title": "GitBoost",
+        "visible": false,
         "width": 1100,
         "height": 760,
         "minWidth": 920,

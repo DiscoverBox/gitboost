@@ -65,10 +65,10 @@ impl Discovery {
         // Share one probe per repository. Never hold the cache lock across Git.
         let entry = {
             let mut cache = self.cache.lock();
-            if !cache.contains_key(&repository)
-                || cache[&repository]
-                    .get()
-                    .is_some_and(|e| e.checked_at.elapsed() >= e.ttl)
+            if cache
+                .get(&repository)
+                .and_then(|cell| cell.get())
+                .is_none_or(|entry| entry.checked_at.elapsed() >= entry.ttl)
             {
                 cache.retain(|_, cell| {
                     cell.get().map_or_else(
@@ -90,10 +90,10 @@ impl Discovery {
                 .await;
                 let transport_failure = matches!(probe, Ok(Err(git::GitFailure::Transport(_))));
                 if transport_failure {
-                    if let Some(notify) = &self.on_probe_failure {
-                        if let Some(id) = self.request_recheck() {
-                            notify(id);
-                        }
+                    if let (Some(notify), Some(id)) =
+                        (&self.on_probe_failure, self.request_recheck())
+                    {
+                        notify(id);
                     }
                 }
                 Ok::<_, tokio::sync::TryAcquireError>(CacheEntry {

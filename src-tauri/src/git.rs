@@ -223,6 +223,8 @@ fn classify_failure(raw: &str) -> GitFailure {
         .map_or(lower.as_str(), |(_, reason)| reason);
     if reason.contains("authentication") || reason.contains("terminal prompts disabled") {
         Other(message("节点要求认证，不符合公开 Smart HTTP"))
+    } else if reason.contains("returned error: 429") {
+        Transport(message("节点请求频率受限"))
     } else if reason.contains("not found") || reason.contains("returned error: 4") {
         Other(message("测试仓库无法访问，节点可能不兼容 Smart HTTP"))
     } else if reason.contains("timed out") || reason.contains("timeout") {
@@ -1054,6 +1056,19 @@ mod tests {
 
     fn node() -> NodeDefinition {
         NodeDefinition::fastgit()
+    }
+
+    #[test]
+    fn distinguishes_transport_failures_from_anonymous_repository_denials() {
+        for status in [401, 403, 404, 429, 502, 503] {
+            let error = classify_failure(&format!(
+                "fatal: unable to access 'https://github.com/ssl/timeout.git/': The requested URL returned error: {status}"
+            ));
+            assert_eq!(
+                matches!(error, GitFailure::Transport(_)),
+                status == 429 || status >= 500
+            );
+        }
     }
 
     #[test]
