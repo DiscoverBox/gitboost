@@ -1,0 +1,74 @@
+name: Desktop memory and tray checks
+on:
+  push:
+    branches: [codex/iced-native-compare-461289c]
+    paths:
+      - scripts/desktop/**
+      - .github/workflows/iced-measure.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x64
+          - os: macos-15
+            platform: macos-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Identify the release build for this source revision
+        id: build
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          revision=$(git log -1 --format=%H -- src-iced src-tauri src .github/workflows/iced-native.yml)
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/iced-native.yml/runs?head_sha=$revision&event=push" --jq '.workflow_runs[0].id')
+          test -n "$run" && test "$run" != null || exit 1
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          for i in {1..90}; do
+            files=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" --jq '.artifacts[].name')
+            if grep -qx 'gitboost-${{ matrix.platform }}' <<< "$files"; then exit 0; fi
+            sleep 15
+          done
+          exit 1
+      - uses: actions/download-artifact@v4
+        with:
+          name: gitboost-${{ matrix.platform }}
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.build.outputs.run }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install native test tools
+        shell: bash
+        run: |
+          tar -xzf ${{ matrix.platform }}.tar.gz
+          test "$(cat native/revision.txt)" = "${{ steps.build.outputs.revision }}"
+          python -m pip install psutil==7.2.2
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            python -m pip install --only-binary=:all: pyobjc-framework-Quartz
+          fi
+      - name: Check tray, login entry and ten open-close cycles
+        run: python -u scripts/desktop/compare.py
+      - name: Keep partial measurements on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.platform }}
+          path: comparison.json
+          if-no-files-found: warn
+          retention-days: 7

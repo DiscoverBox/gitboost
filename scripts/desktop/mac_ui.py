@@ -1,0 +1,105 @@
+"""Use the real status item and NSWindow in the GUI login session."""
+import os
+from pathlib import Path
+import plistlib
+import subprocess
+import time
+
+import AppKit
+import Quartz as q
+
+
+def windows(pid):
+    info = q.CGWindowListCopyWindowInfo(q.kCGWindowListOptionOnScreenOnly, q.kCGNullWindowID)
+    return [(int(w['kCGWindowLayer']), dict(w['kCGWindowBounds'])) for w in info
+            if w['kCGWindowOwnerPID'] == pid and w.get('kCGWindowAlpha', 1) > 0]
+
+
+def visible(pid):
+    return [b for layer, b in windows(pid) if layer == 0 and b['Width'] > 800 and b['Height'] > 500]
+
+
+def tray(pid):
+    return next((b for _, b in windows(pid)
+                 if 10 <= b['Width'] < 100 and 10 <= b['Height'] < 60 and b['Y'] < 48), None)
+
+
+def mouse(x, y, right=False):
+    events = (q.kCGEventRightMouseDown, q.kCGEventRightMouseUp) if right else (
+        q.kCGEventLeftMouseDown, q.kCGEventLeftMouseUp)
+    for event in (q.kCGEventMouseMoved, *events):
+        q.CGEventPost(q.kCGHIDEventTap, q.CGEventCreateMouseEvent(None, event, (x, y), int(right)))
+        time.sleep(.1)
+
+
+def tray_click(pid, right=False):
+    b = tray(pid)
+    mouse(b['X'] + b['Width'] / 2, b['Y'] + b['Height'] / 2, right)
+
+
+def menu(pid):
+    return any(layer > 0 and b['Width'] > 100 and b['Height'] > 75 for layer, b in windows(pid))
+
+
+def escape():
+    for down in [True, False]:
+        q.CGEventPost(q.kCGHIDEventTap, q.CGEventCreateKeyboardEvent(None, 53, down))
+
+
+def click(pid, x, y):
+    app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+    app.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
+    time.sleep(.4)
+    if not app.isActive():
+        raise RuntimeError('app is not in the foreground')
+    b = visible(pid)[0]
+    mouse(b['X'] + x, b['Y'] + y)
+
+
+def close(pid):
+    click(pid, 14, 16)
+
+
+def agent(name):
+    return Path.home() / 'Library' / 'LaunchAgents' / f'{name}.plist'
+
+
+def startup(name):
+    try:
+        return plistlib.loads(agent(name).read_bytes())
+    except FileNotFoundError:
+        return None
+
+
+def verify_startup(name, exe):
+    item = startup(name)
+    assert item['Label'] == name and item['RunAtLoad'] is True
+    assert item['ProgramArguments'] == [str(exe.resolve()), '--background'], item
+    return 'LaunchAgent'
+
+
+def domain():
+    return f'gui/{os.getuid()}'
+
+
+def replay(name, exe):
+    verify_startup(name, exe)
+    subprocess.run(['launchctl', 'bootstrap', domain(), str(agent(name))], check=True)
+    for _ in range(40):
+        out = subprocess.check_output(['launchctl', 'print', domain() + '/' + name], text=True)
+        for line in out.splitlines():
+            if line.strip().startswith('pid = '):
+                return int(line.split('=')[1])
+        time.sleep(.25)
+    raise RuntimeError('RunAtLoad did not start the app')
+
+
+def cleanup(name, exe):
+    if startup(name):
+        verify_startup(name, exe)
+        agent(name).unlink()
+    subprocess.run(['launchctl', 'bootout', domain() + '/' + name], capture_output=True)
+
+
+def diagnosis(pid):
+    return dict(windows=windows(pid), canPostEvents=bool(q.CGPreflightPostEventAccess()))

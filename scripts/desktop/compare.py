@@ -1,0 +1,203 @@
+"""Compare unchanged release executables on fresh GitHub-hosted desktop runners."""
+from pathlib import Path
+import json
+import os
+import platform
+from statistics import median
+import subprocess
+import sys
+import time
+import traceback
+
+import psutil
+
+WIN = sys.platform == 'win32'
+ROOT = Path(__file__).resolve().parents[2]
+NATIVE = ROOT / 'native'
+RESULT = ROOT / 'comparison.json'
+MIB = 1024 ** 2
+
+
+def wait_for(check, name, timeout=8):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if check():
+            return
+        time.sleep(.15)
+    raise RuntimeError('Timeout waiting for ' + name)
+
+
+def webkit():
+    if WIN:
+        return set()
+    # macOS may assign WebKit XPC services to launchd instead of the app.
+    return {p.pid for p in psutil.process_iter(['name'])
+            if (p.info.get('name') or '').startswith('com.apple.WebKit.')}
+
+
+def sample(proc, baseline):
+    descendants = {p.pid for p in proc.children(recursive=True)}
+    extras = webkit() - baseline - descendants
+    parts = {}
+    for pid in [proc.pid, *sorted(descendants | extras)]:
+        try:
+            p = psutil.Process(pid)
+            mem = p.memory_info()
+            parts[pid] = dict(name=p.name(), rss=mem.rss,
+                              private=getattr(mem, 'private', None), xpc=pid in extras)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            if pid == proc.pid:
+                raise
+    return dict(main=parts[proc.pid]['rss'],
+                tree=sum(d['rss'] for d in parts.values() if not d['xpc']),
+                total=sum(d['rss'] for d in parts.values()),
+                private=sum(d['private'] or 0 for d in parts.values()) if WIN else None,
+                processes=parts)
+
+
+def measure(proc, baseline, report, stage):
+    samples = []
+    for _ in range(7):
+        samples.append(sample(proc, baseline))
+        time.sleep(.4)
+    measures = {k: round(median(s[k] for s in samples) / MIB, 2)
+                for k in ('main', 'tree', 'total', 'private') if samples[0][k] is not None}
+    print(stage, measures, flush=True)
+    report['memory'][stage] = dict(medianMiB=measures, samples=samples)
+
+
+def check(proc, shown):
+    assert proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE, 'unexpected process exit'
+    n = len(ui.visible(proc.pid))
+    assert n <= 1, 'duplicate main windows'
+    return n == int(shown)
+
+
+def stop(proc):
+    if proc and proc.is_running():
+        proc.terminate()
+        try:
+            proc.wait(8)
+        except psutil.TimeoutExpired:
+            proc.kill()
+            proc.wait(5)
+
+
+def login_check(proc, name, exe, result):
+    """Use the settings switch, verify the OS entry and actually run its command."""
+    pid = proc.pid
+    ui.click(pid, 60, 340)
+    time.sleep(1)
+    ui.click(pid, 1024, 279)
+    wait_for(lambda: ui.startup(name), 'login registration')
+    result['registered'] = ui.verify_startup(name, exe)
+    stop(proc)
+    time.sleep(1)
+    restarted = psutil.Process(ui.replay(name, exe))
+    try:
+        wait_for(lambda: ui.tray(restarted.pid), 'startup tray', 20)
+        time.sleep(4)
+        assert check(restarted, False), 'startup unexpectedly opened a window'
+        result['replay'] = 'HKCU Run command' if WIN else 'launchctl bootstrap RunAtLoad'
+        ui.tray_click(restarted.pid)
+        wait_for(lambda: check(restarted, True), 'startup tray click')
+        time.sleep(2)
+        ui.click(restarted.pid, 60, 340)
+        time.sleep(1)
+        ui.click(restarted.pid, 1024, 279)
+        wait_for(lambda: not ui.startup(name), 'login removal')
+        result['unregistered'] = True
+    finally:
+        stop(restarted)
+
+
+def compare(iced, report):
+    name = 'GitBoostIced' if iced else 'GitBoost'
+    exe = NATIVE / (('gitboost-iced' if iced else 'GitBoost') + ('.exe' if WIN else ''))
+    data = Path(os.environ['APPDATA']) if WIN else Path.home() / 'Library/Application Support'
+    profile = data / ('pro.gitboost.iced' if iced else 'pro.gitboost.desktop')
+    if profile.exists() or ui.startup(name) is not None:
+        raise RuntimeError('Refusing to replace existing profile or startup entry')
+    profile.mkdir(parents=True)
+    settings = dict(schemaVersion=1, accelerationEnabled=False, currentNodeId=None,
+                    routeScope='allowlist', healthCheckMinutes=0, launchAtLogin=False,
+                    logLevel='info', mcpEnabled=False, usageLoggingEnabled=True,
+                    lastAppliedAt=None, consentAcknowledgedAt=None)
+    settings_file = profile / 'settings.json'
+    settings_file.write_text(json.dumps(settings), encoding='utf-8')
+    baseline = webkit()
+    child = subprocess.Popen([str(exe), '--background'], cwd=NATIVE)
+    proc = psutil.Process(child.pid)
+    pid = proc.pid
+    try:
+        time.sleep(20)
+        assert child.poll() is None, f'exited with {child.returncode}'
+        assert check(proc, False), 'cold start unexpectedly opened a window'
+        actual = json.loads(settings_file.read_text(encoding='utf-8'))
+        for k in ['healthCheckMinutes', 'mcpEnabled', 'accelerationEnabled']:
+            assert actual[k] == settings[k], f'unexpected {k}'
+        report['coldHidden'] = True
+        measure(proc, baseline, report, 'cold')
+        report['desktop'] = ui.diagnosis(pid)
+        wait_for(lambda: ui.tray(pid), 'tray icon')
+        report['tray'] = True
+        for cycle in range(1, 11):
+            ui.tray_click(pid)
+            wait_for(lambda: check(proc, True), 'main window')
+            time.sleep(2)
+            if cycle in (1, 10):
+                measure(proc, baseline, report, f'open{cycle}')
+            ui.close(pid)
+            wait_for(lambda: check(proc, False), 'close to tray')
+            time.sleep(1)
+            assert ui.tray(pid), 'tray disappeared'
+            report['cycles'] = cycle
+            if cycle in (1, 5, 10):
+                measure(proc, baseline, report, f'closed{cycle}')
+        time.sleep(60)
+        assert check(proc, False) and ui.tray(pid)
+        measure(proc, baseline, report, 'idle60')
+        ui.tray_click(pid, right=True)
+        time.sleep(.7)
+        report['menu'] = ui.menu(pid)
+        ui.escape()
+        time.sleep(.7)
+        ui.tray_click(pid)
+        wait_for(lambda: check(proc, True), 'reopen after menu')
+        time.sleep(2)
+        login_check(proc, name, exe, report)
+        assert report['menu'], 'tray context menu was not observed'
+    finally:
+        stop(proc)
+        child.wait(timeout=10)
+        ui.cleanup(name, exe)
+
+
+def run():
+    if os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted' or os.environ.get('GITHUB_ACTIONS') != 'true':
+        raise RuntimeError('This test requires a fresh disposable GitHub-hosted GUI runner')
+    os.environ.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=str(NATIVE / 'global.gitconfig'))
+    result = dict(platform=platform.platform(), arch=platform.machine(),
+                  revision=(NATIVE / 'revision.txt').read_text().strip())
+    for name in ['Iced', 'Tauri']:
+        print(name, flush=True)
+        row = result[name] = dict(memory={}, cycles=0)
+        try:
+            compare(name == 'Iced', row)
+        except Exception as e:
+            row['error'] = repr(e)
+            traceback.print_exc()
+        RESULT.write_text(json.dumps(result, indent=2), encoding='utf-8')
+        time.sleep(3)
+    if any('error' in result[name] for name in ('Iced', 'Tauri')):
+        raise SystemExit(1)
+
+
+if __name__ == '__main__':
+    if WIN:
+        import windows_ui as ui
+    elif sys.platform == 'darwin':
+        import mac_ui as ui
+    else:
+        raise SystemExit('A native Windows or macOS desktop is required')
+    run()
