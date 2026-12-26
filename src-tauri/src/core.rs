@@ -146,7 +146,7 @@ impl AppCore {
             settings.health_check_minutes = DEFAULT_HEALTH_CHECK_MINUTES;
             atomic_write_json(&self.paths.settings, &settings)?;
         }
-        self.initialize_node_files()?;
+        self.initialize_node_files(&mut settings)?;
         let (_, health_rebuilt) = load_or_rebuild_json::<HashMap<String, HealthSummary>>(
             &self.paths.health,
             &self.paths.backups,
@@ -180,11 +180,37 @@ impl AppCore {
         Ok(())
     }
 
-    fn initialize_node_files(&self) -> Result<(), String> {
-        if !self.paths.nodes.exists() {
+    fn initialize_node_files(&self, settings: &mut Settings) -> Result<(), String> {
+        let custom_corrupt = self.paths.nodes.exists() && self.custom_nodes().is_err();
+        let system_corrupt = self.paths.system_nodes.exists()
+            && load_json::<Vec<String>>(&self.paths.system_nodes)
+                .and_then(normalize_system_urls)
+                .is_err();
+        if custom_corrupt {
+            backup_file(&self.paths.nodes, &self.paths.backups, "corrupt-nodes.json")?;
+        }
+        if system_corrupt {
+            backup_file(
+                &self.paths.system_nodes,
+                &self.paths.backups,
+                "corrupt-system-nodes.json",
+            )?;
+        }
+        if custom_corrupt || system_corrupt {
+            // Never silently route through a replacement catalog on restart.
+            settings.acceleration_enabled = false;
+            settings.current_node_id = None;
+            atomic_write_json(&self.paths.settings, settings)?;
+            let _ = append_log(
+                &self.paths.logs,
+                "ERROR",
+                "corrupt node list backed up, acceleration disabled",
+            );
+        }
+        if custom_corrupt || !self.paths.nodes.exists() {
             atomic_write_json(&self.paths.nodes, &Vec::<NodeDefinition>::new())?;
         }
-        if !self.paths.system_nodes.exists() {
+        if system_corrupt || !self.paths.system_nodes.exists() {
             atomic_write_json(
                 &self.paths.system_nodes,
                 &vec![FASTGIT_REWRITE_BASE.to_string()],
@@ -2010,6 +2036,49 @@ mod tests {
         assert!(backup_names
             .iter()
             .any(|name| name.ends_with("corrupt-routes.json")));
+    }
+
+    #[test]
+    fn corrupt_node_lists_are_backed_up_without_switching_to_another_provider() {
+        for (name, damaged) in [
+            ("nodes.json", "[{"),
+            ("system-nodes.json", "["),
+            ("system-nodes.json", "[]"),
+            ("system-nodes.json", r#"["invalid"]"#),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            let core = AppCore::new(root.to_owned()).unwrap();
+            let custom = custom_node("custom", "Test", "https://example.org/https://github.com/");
+            configure_automatic_nodes(&core, &[custom], "custom");
+            core.acknowledge_consent().unwrap();
+            let other = if name == "nodes.json" {
+                &core.paths.system_nodes
+            } else {
+                &core.paths.nodes
+            };
+            let original = fs::read(other).unwrap();
+            fs::write(root.join(name), damaged).unwrap();
+            let restarted = AppCore::new(root.to_owned()).unwrap();
+            let state = restarted.snapshot().unwrap();
+            assert!(!state.settings.acceleration_enabled);
+            assert!(state.settings.current_node_id.is_none());
+            assert!(state.settings.consent_acknowledged_at.is_some());
+            assert!(state
+                .nodes
+                .iter()
+                .any(|n| n.node.rewrite_base == FASTGIT_REWRITE_BASE));
+            assert_eq!(fs::read(other).unwrap(), original);
+            assert!(fs::read_dir(&restarted.paths.backups)
+                .unwrap()
+                .flatten()
+                .any(|f| {
+                    f.file_name()
+                        .to_string_lossy()
+                        .ends_with(&format!("corrupt-{name}"))
+                        && fs::read(f.path()).unwrap() == damaged.as_bytes()
+                }));
+        }
     }
 
     #[test]

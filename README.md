@@ -163,7 +163,7 @@ cargo run --release --locked --manifest-path src-iced/Cargo.toml -- --system-git
 
 工作流在临时桌面上从安装目录运行 Iced。内存测试关闭加速、定时健康检查和 MCP。先分别测冷启动、10 次开关和回托盘 60 秒，再从开始菜单或 LaunchServices 打开应用。最后让两个程序同时驻留 2 小时，开始时各开关 10 次，第 30、60、90 分钟各再开关 5 次，每分钟检查托盘。结束后再从托盘打开窗口，并验证卸载保留配置。
 
-两次内存测试之间，工作流用一次性 Iced 配置启用自动线路，通过真实 Git 交替直连和加速浅克隆 `octocat/Hello-World`、`rust-lang/regex` 各 3 轮。只读取公开仓库，不检出代码，不推送。`trial.json` 记录耗时、失败、提交和文件树比对、强制终止后的重启及损坏配置恢复情况。中文输入测试通过系统拼音键入 `zhongwen`，空格选词，回车保存。只有节点名称落盘为“中文”才算通过，需单独查看 `ime.status`。托管机网络和输入法组件可能与日常设备不同。
+两次内存测试之间，工作流用一次性 Iced 配置启用自动线路，通过真实 Git 交替直连和加速浅克隆 `octocat/Hello-World`、`rust-lang/regex`、`DiscoverBox/gitboost` 和 `git/git` 各 3 轮。只读取公开仓库，不检出代码，不推送。`trial.json` 记录耗时、失败、提交和文件树比对、强制终止后的重启及损坏配置恢复情况。中文输入测试通过系统拼音键入 `zhongwen`，空格选词，回车保存。只有节点名称落盘为“中文”才算通过，需单独查看 `ime.status`。托管机网络和输入法组件可能与日常设备不同。
 
 - `comparison.json` 和 `residency.json` 每个阶段记录 7 次采样及中位数。RSS 包含子进程及推定同批启动的 WebKit 服务，跨进程相加可能重复统计共享页。macOS 另记物理内存占用（footprint），Windows 另记进程私有提交量（private）。
 - macOS 发送实际鼠标事件，Windows 验证图标已注册并发送托盘鼠标回调。自启测试通过设置界面开关启动项，执行注册表中的命令或加载 LaunchAgent，检查无窗口启动、托盘唤起和取消注册。托管机没有跨重启保留的桌面会话，真实重启登录需要在同一台设备上另验。

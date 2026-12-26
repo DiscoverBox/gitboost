@@ -14,7 +14,7 @@ import compare
 
 ROOT = compare.ROOT
 WIN = compare.WIN
-REPOS = ('octocat/Hello-World', 'rust-lang/regex')
+REPOS = ('octocat/Hello-World', 'rust-lang/regex', 'DiscoverBox/gitboost', 'git/git')
 OUT = ROOT / 'trial.json'
 
 
@@ -197,8 +197,23 @@ def exercise(profile, result):
             print('IME trial could not finish:', error)
     finally:
         compare.stop(proc)
+    # Damage the node catalog while Git is still registered. A healthy user
+    # list must survive, and a rebuilt catalog must not silently switch hosts.
+    catalog = profile / 'system-nodes.json'
+    original_nodes = nodes.read_bytes()
+    catalog.write_bytes(b'[]')
+    proc = launch(profile)
+    try:
+        url = f'https://github.com/{REPOS[0]}.git'
+        assert json.loads(catalog.read_bytes()) and nodes.read_bytes() == original_nodes
+        assert any(p.read_bytes() == b'[]' for p in (profile / 'backups').glob('*-corrupt-system-nodes.json'))
+        assert not preferences(settings)['accelerationEnabled']
+        assert git_output(profile, environment(profile), 'ls-remote', '--get-url', url) == url
+        result['catalogRecovery'] = True
+    finally:
+        compare.stop(proc)
     broken = b'{"partial":'
-    damaged = ['settings.json', 'health.json', 'routes.json']
+    damaged = ['settings.json', 'health.json', 'routes.json', 'nodes.json']
     for name in damaged:
         (profile / name).write_bytes(broken)
     proc = launch(profile)
@@ -210,7 +225,7 @@ def exercise(profile, result):
         assert not state['accelerationEnabled'] and not state['mcpEnabled']
         assert json.loads((profile / 'routes.json').read_bytes()) == []
         assert json.loads((profile / 'health.json').read_bytes()) == {}
-        assert json.loads(nodes.read_bytes())[0]['id'] == 'trial'
+        assert json.loads(nodes.read_bytes()) == []
         assert git_output(profile, environment(profile), 'ls-remote', '--get-url', url) == url
         assert len(result['quarantined']) == len(damaged)
         ui.tray_click(proc.pid)
@@ -240,6 +255,9 @@ def run(target):
             exercise(profile, result)
             assert result['prepared'] and result['routeSurvived']
             assert not any(row.get('sameContent') is False for row in result['clones'])
+            print('Chinese input:', json.dumps(result['ime']), flush=True)
+            if result['ime']['status'] != 'passed':
+                print('::warning::System IME did not complete the Chinese input trial. Check trial.json.')
         finally:
             OUT.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding='utf-8')
             if profile.exists():

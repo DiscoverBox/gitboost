@@ -16,8 +16,14 @@ fn prepare_public_profile() {
     env::set_current_dir(&root).unwrap();
     let core = AppCore::new(root).unwrap();
     core.update_settings(0, "info").unwrap();
-    core.add_route("octocat/Hello-World").unwrap();
-    core.add_route("rust-lang/regex").unwrap();
+    for repo in [
+        "octocat/Hello-World",
+        "rust-lang/regex",
+        "DiscoverBox/gitboost",
+        "git/git",
+    ] {
+        core.add_route(repo).unwrap();
+    }
     core.acknowledge_consent().unwrap();
     // A CDN outage still leaves the built-in route available for a live probe.
     if core.refresh_system_nodes().is_err() {

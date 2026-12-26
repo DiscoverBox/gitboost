@@ -177,20 +177,27 @@ def pinyin_keys(pid, screenshot):
 
     with tempfile.TemporaryDirectory() as folder:
         switch = Path(folder) / 'pinyin'
-        subprocess.run(['clang', Path(__file__).with_name('pinyin.c'), '-framework', 'Carbon',
-                        '-o', switch], check=True, timeout=30)
+        build = subprocess.run(['clang', Path(__file__).with_name('pinyin.c'), '-framework', 'Carbon',
+                                '-o', switch], text=True, capture_output=True, timeout=30)
+        if build.returncode:
+            return dict(status='unverified', error=build.stderr[-1000:])
 
+        diagnostics = []
         def source(*args):
-            return subprocess.check_output([switch, *args], text=True, timeout=10).strip()
+            result = subprocess.run([switch, *args], text=True, capture_output=True, timeout=10)
+            diagnostics.append(dict(target=args, result=result.returncode, message=result.stderr[-1000:]))
+            return result.stdout.strip()
 
         original = source()
+        if not original:
+            return dict(status='unverified', diagnostics=diagnostics)
         desired = 'com.apple.inputmethod.SCIM.ITABC'
         try:
             source(desired)
             time.sleep(1.5)
             current = source()
             if current != desired:
-                return dict(status='unavailable', source=current)
+                return dict(status='unavailable', source=current, diagnostics=diagnostics)
             key(0, q.kCGEventFlagMaskCommand)
             for code in (6, 4, 31, 45, 5, 13, 14, 45):  # zhongwen
                 key(code)
