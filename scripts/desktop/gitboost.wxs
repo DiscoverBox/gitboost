@@ -17,13 +17,16 @@
               <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="GitBoost"
                         WorkingDirectory="INSTALLDIR" Advertise="yes" Icon="GitBoost.ico"/>
             </File>
-            <File Id="License" Source="LICENSE"/>
+          </Component>
+          <Component Id="DesktopLicense" Guid="*" Win64="yes">
+            <File Id="License" Source="LICENSE" KeyPath="yes"/>
           </Component>
         </Directory>
       </Directory>
     </Directory>
     <Feature Id="Complete" Title="GitBoost" Level="1">
       <ComponentRef Id="DesktopApp"/>
+      <ComponentRef Id="DesktopLicense"/>
     </Feature>
   </Product>
 </Wix>
