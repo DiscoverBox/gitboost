@@ -289,6 +289,14 @@ mod tests {
 
     #[test]
     fn rejects_untrusted_targets_and_never_probes_writes() {
+        // Check immediate socket release in a process that isn't concurrently
+        // spawning Git children which can inherit the listening descriptor.
+        if crate::core::tests::rerun_with_isolated_git(
+            "router::tests::rejects_untrusted_targets_and_never_probes_writes",
+            "GITBOOST_ROUTER_CHILD",
+        ) {
+            return;
+        }
         let state = Arc::new(Discovery {
             node: NodeDefinition::fastgit(),
             cache: Mutex::default(),

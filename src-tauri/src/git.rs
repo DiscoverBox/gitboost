@@ -546,18 +546,24 @@ fn edit_include(file: &Path, mut values: Vec<String>, append: Option<&Path>) -> 
     fs::copy(&path, &staged).map_err(|e| e.to_string())?;
     values.sort();
     values.dedup();
+    // Git for Windows rejects the verbatim path returned by canonicalize.
+    // Keep the resolved path for atomic replacement and give Git a relative name.
+    let name = staged
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("无法解析 Git 全局配置文件名")?;
     for value in values {
         let output = run_git(
             [
                 "config",
                 "--file",
-                &staged.to_string_lossy(),
+                name,
                 "--unset-all",
                 "--fixed-value",
                 "include.path",
                 &value,
             ],
-            None,
+            staged.parent(),
             Duration::from_secs(8),
         )?;
         if !output.status.success() {

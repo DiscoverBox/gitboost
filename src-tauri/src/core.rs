@@ -52,13 +52,22 @@ const HEALTH_CHECK_INTERVALS: [u32; 6] = [
 #[derive(Debug)]
 pub struct AppCore {
     paths: AppPaths,
-    _instance: fs::File,
+    instance: fs::File,
     lock: Mutex<()>,
     full_node_test_lock: Mutex<()>,
     full_node_test_result: Mutex<Option<Result<Vec<NodeEntry>, String>>>,
     usage_listening: AtomicBool,
     router: Mutex<Option<DiscoveryRouter>>,
     exiting: AtomicBool,
+}
+
+impl Drop for AppCore {
+    fn drop(&mut self) {
+        self.router.get_mut().take();
+        // A concurrently spawned child can briefly inherit an open file
+        // descriptor before exec. Release ownership explicitly on restart.
+        let _ = self.instance.unlock();
+    }
 }
 
 struct CatalogUpdate {
@@ -167,7 +176,7 @@ impl AppCore {
         ensure_dir(&paths.logs)?;
         let core = Self {
             paths,
-            _instance: instance,
+            instance,
             lock: Mutex::new(()),
             full_node_test_lock: Mutex::new(()),
             full_node_test_result: Mutex::new(None),
@@ -1965,10 +1974,10 @@ fn fetch_system_catalog_url(url: &str) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn rerun_with_isolated_git(test_name: &str, marker: &str) -> bool {
+    pub(crate) fn rerun_with_isolated_git(test_name: &str, marker: &str) -> bool {
         if std::env::var_os(marker).is_some() {
             return false;
         }
