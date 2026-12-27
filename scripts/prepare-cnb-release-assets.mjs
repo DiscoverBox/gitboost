@@ -3,7 +3,7 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 
-import { assertReleaseTagMatches, readProjectVersion } from "./version.mjs";
+import { assertReleaseTagMatches, compareStableVersions, readProjectVersion } from "./version.mjs";
 
 const defaultProjectRoot = fileURLToPath(new URL("../", import.meta.url));
 
@@ -17,6 +17,10 @@ export function releaseAssetPlan(version) {
     {
       sourceName: `GitBoost_${version}_aarch64.dmg`,
       aliasName: "GitBoost-macOS-arm64.dmg",
+    },
+    {
+      sourceName: `GitBoost_${version}_aarch64.pkg`,
+      aliasName: "GitBoost-macOS-arm64.pkg",
     },
     {
       sourceName: `GitBoost_${version}_x64-setup.exe`,
@@ -56,6 +60,10 @@ export async function prepareCnbReleaseAssets({
       redirect: "follow",
       signal: AbortSignal.timeout(10 * 60 * 1000),
     });
+    if (response.status === 404 && asset.sourceName.endsWith(".pkg") && compareStableVersions(version, "0.4.2") <= 0) {
+      logger(`旧版本没有 PKG，跳过 ${asset.sourceName}`);
+      continue;
+    }
     if (!response.ok) {
       throw new Error(`下载失败：${asset.sourceName}（HTTP ${response.status}）`);
     }

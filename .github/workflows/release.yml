@@ -41,12 +41,12 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           base="packages/GitBoost_${TAG#v}"
-          files=("${base}_aarch64.dmg" "${base}_aarch64.app.tar.gz" "${base}_x64-setup.exe" "${base}_x64_en-US.msi")
+          files=("${base}_aarch64.dmg" "${base}_aarch64.pkg" "${base}_aarch64.app.tar.gz" "${base}_x64-setup.exe" "${base}_x64_en-US.msi")
           for file in "${files[@]}"; do test -s "$file"; done
           gh release create "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
             --title "GitBoost $TAG" --notes-file - <<'NOTES'
-          GitBoost desktop for macOS Apple Silicon (DMG and app archive) and Windows x64 (NSIS and MSI).
+          GitBoost desktop for macOS Apple Silicon (DMG, PKG and app archive) and Windows x64 (NSIS and MSI).
 
-          The macOS package is ad hoc signed and has not been notarized. Treat Windows packages as unsigned unless their Authenticode signature verifies successfully.
+          The macOS app is ad hoc signed. The PKG installer is unsigned. Neither is notarized. Treat Windows packages as unsigned unless their Authenticode signature verifies successfully.
           See the [code signing policy](https://github.com/DiscoverBox/gitboost/blob/main/CODE_SIGNING_POLICY.md).
           NOTES

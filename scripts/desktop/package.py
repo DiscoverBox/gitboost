@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = ROOT / 'packages'
@@ -25,8 +26,48 @@ def run(*args):
     subprocess.run(args, check=True, timeout=1800 if args[0] == 'cargo' else 180)
 
 
+def build_pkg(source, info, pkg):
+    work = source.parent
+    identifier = info['CFBundleIdentifier']
+    version = info['CFBundleVersion']
+    component = work / 'GitBoost-component.pkg'
+    settings = work / 'components.plist'
+    settings.write_bytes(plistlib.dumps([dict(
+        RootRelativeBundlePath=APP, BundleIsRelocatable=False, BundleIsVersionChecked=True,
+        BundleHasStrictIdentifier=True, BundleOverwriteAction='upgrade',
+    )]))
+    run('pkgbuild', '--root', source, '--component-plist', settings,
+        '--identifier', identifier + '.pkg', '--version', version,
+        '--install-location', '/Applications', component)
+
+    requirements = work / 'requirements.plist'
+    requirements.write_bytes(plistlib.dumps(dict(arch=['arm64'], os=[info['LSMinimumSystemVersion']])))
+    distribution = work / 'Distribution.xml'
+    run('productbuild', '--synthesize', '--product', requirements, '--package', component, distribution)
+    root = ET.parse(distribution).getroot()
+    ET.SubElement(root, 'title').text = f'GitBoost {version}'
+    ET.SubElement(root, 'domains', enable_anywhere='false', enable_currentUserHome='false',
+                  enable_localSystem='true')
+    must_close = ET.SubElement(root.find('pkg-ref'), 'must-close')
+    ET.SubElement(must_close, 'app', id=identifier)
+    ET.ElementTree(root).write(distribution, encoding='utf-8', xml_declaration=True)
+    run('productbuild', '--distribution', distribution, '--package-path', work, pkg)
+
+    extracted = work / 'extracted'
+    run('pkgutil', '--expand-full', pkg, extracted)
+    metadata = ET.parse(extracted / component.name / 'PackageInfo').getroot()
+    assert metadata.get('install-location') == '/Applications'
+    assert metadata.get('version') == version
+    payload = extracted / component.name / 'Payload'
+    assert list(payload.iterdir()) == [payload / APP]
+    binary = Path(APP) / 'Contents/MacOS' / BINARY
+    assert filecmp.cmp(payload / binary, source / binary, shallow=False)
+    run('codesign', '--verify', '--deep', '--strict', payload / APP)
+
+
 def build_mac(version):
     dmg = OUTPUT / f'GitBoost_{version}_aarch64.dmg'
+    pkg = OUTPUT / f'GitBoost_{version}_aarch64.pkg'
     archive = OUTPUT / f'GitBoost_{version}_aarch64.app.tar.gz'
     with tempfile.TemporaryDirectory() as folder:
         source = Path(folder) / 'source'
@@ -49,6 +90,7 @@ def build_mac(version):
         run('codesign', '--force', '--sign', '-', bundle)
         run('codesign', '--verify', '--deep', '--strict', bundle)
         run('tar', '-czf', archive, '-C', source, APP)
+        build_pkg(source, info, pkg)
         shutil.copy2(ROOT / 'scripts/open-gitboost.command', source / '无法打开时请双击.command')
         (source / 'Applications').symlink_to('/Applications')
         run('hdiutil', 'create', '-ov', '-fs', 'HFS+', '-volname', 'GitBoost',

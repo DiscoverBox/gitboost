@@ -37,7 +37,9 @@ test("prepares versioned assets, stable aliases, and checksums", async (t) => {
   });
 
   assert.equal(result.releaseTag, "v0.2.5");
-  assert.equal(requestedUrls.length, 4);
+  assert.equal(requestedUrls.length, 5);
+  assert.ok(result.files.includes("GitBoost_0.2.5_aarch64.pkg"));
+  assert.ok(result.files.includes("GitBoost-macOS-arm64.pkg"));
   assert.deepEqual(
     requestedUrls.map((url) => url.split("/").at(-1)),
     releaseAssetPlan("0.2.5").map(({ sourceName }) => sourceName),
@@ -55,12 +57,28 @@ test("prepares versioned assets, stable aliases, and checksums", async (t) => {
   const checksumLines = (await readFile(path.join(result.outputDirectory, "SHA256SUMS"), "utf8"))
     .trim()
     .split("\n");
-  assert.equal(checksumLines.length, 7);
+  assert.equal(checksumLines.length, 9);
   for (const line of checksumLines) {
     const [, expectedHash, name] = /^(\w{64})  (.+)$/.exec(line);
     const contents = await readFile(path.join(result.outputDirectory, name));
     assert.equal(expectedHash, createHash("sha256").update(contents).digest("hex"));
   }
+});
+
+test("only permits missing PKG assets for releases through v0.4.2", async (t) => {
+  async function sync(version) {
+    const projectRoot = await makeProject(version);
+    t.after(() => rm(projectRoot, { recursive: true, force: true }));
+    return prepareCnbReleaseAssets({
+      projectRoot,
+      logger: () => {},
+      fetchImpl: async (url) => new Response("asset", { status: url.endsWith(".pkg") ? 404 : 200 }),
+    });
+  }
+  const { files } = await sync("0.4.2");
+  assert.equal(files.length, 8);
+  assert.ok(!files.some((file) => file.endsWith(".pkg")));
+  await assert.rejects(sync("0.4.3"), /aarch64\.pkg.*404/);
 });
 
 test("rejects a release tag that does not match Cargo.toml", async (t) => {

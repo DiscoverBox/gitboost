@@ -16,7 +16,9 @@ Windows 要先安装 [Git for Windows](https://git-scm.com/download/win)。macOS
 
 请只从项目的 [Releases 页面](https://github.com/DiscoverBox/gitboost/releases)下载安装包。安装前核对来源和文件名，不要使用其他站点提供的版本。
 
-- macOS：打开 DMG，把 GitBoost 拖进“应用程序”。当前 macOS 版本没有使用 Apple Developer ID 证书签名，也没有经过 Apple 公证。确认安装包来自上述官方 Releases 页面，再双击 DMG 中的“无法打开时请双击”安装助手，按提示输入管理员密码。
+- macOS 任选一种安装方式。升级前先从菜单栏退出 GitBoost。当前版本没有使用 Apple Developer ID 证书签名，也没有经过 Apple 公证，系统可能会阻止安装或启动。
+  - **PKG 安装向导**。双击 `.pkg`，按提示授权安装到“应用程序”（`/Applications`）。如果系统阻止打开安装包，可以改用 DMG。
+  - **DMG 拖放安装**。打开 DMG，把 GitBoost 拖进“应用程序”。如果应用无法打开，确认安装包来自上述官方 Releases 页面，再双击 DMG 中的“无法打开时请双击”安装助手，按提示输入管理员密码。
 
   如果安装助手也被 macOS 阻止，可以打开终端执行：
 

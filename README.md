@@ -102,7 +102,7 @@ macOS 和 Windows 使用相同的本机地址。工具参数示例：
 
 | 系统 | 架构 | 安装包 |
 | --- | --- | --- |
-| macOS 12 或更高版本 | Apple Silicon（arm64） | `.dmg`、`.app` |
+| macOS 12 或更高版本 | Apple Silicon（arm64） | `.dmg`、`.pkg`、`.app.tar.gz` |
 | 64 位 Windows 10/11 | x86_64 | NSIS `.exe`、`.msi` |
 
 当前不提供 Intel Mac、Universal macOS 或 Linux 安装包。Windows 用户需要预先安装 [Git for Windows](https://git-scm.com/download/win)。
@@ -147,7 +147,7 @@ cargo build --locked --release
 
 安装 Python 3.11 或更高版本。在目标系统运行 `python3 scripts/desktop/package.py build`，Windows 可使用 `python`。脚本只生成安装包，不会在开发机安装或卸载应用。输出位于 `packages/`。
 
-- Apple Silicon Mac 生成 DMG 和包含 `GitBoost.app` 的压缩包。DMG 内附安装助手。
+- Apple Silicon Mac 生成 DMG、PKG 和包含 `GitBoost.app` 的压缩包。DMG 内附安装助手。PKG 使用系统安装器将应用安装到 `/Applications`。构建时会解包 PKG，检查安装路径、版本、可执行文件和应用的临时签名。
 - Windows x64 还需安装 NSIS 3 和 WiX Toolset 3.14，生成当前用户的 NSIS 安装包和系统级 MSI 安装包。升级请沿用原安装格式。
 
 [Native builds](.github/workflows/native-builds.yml) 在临时 Windows 和 macOS 桌面实测安装、托盘、登录项注册和执行、文件选择器、十次开关窗口、卸载及配置保留。手动触发时可选 `live` 验证真实仓库读取、中文输入和异常恢复，或选 `soak` 进行两小时常驻测试。登录项测试不包含系统重启。macOS 的[拼音专项对照](.github/workflows/iced-ime.yml)还会与原生文本框比较。
