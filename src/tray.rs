@@ -50,15 +50,18 @@ fn listen_for_reopen(sender: mpsc::UnboundedSender<Event>) {
     use objc2::{
         ffi,
         runtime::{AnyObject, Bool},
-        sel, ProtocolType,
+        sel, Encode,
     };
-    use objc2_app_kit::{NSApp, NSApplication, NSApplicationDelegate};
+    use objc2_app_kit::{NSApp, NSApplication};
 
     let app = NSApp(objc2::MainThreadMarker::new().expect("AppKit event thread"));
     let delegate = app.delegate().expect("Winit application delegate");
     let object: &AnyObject = (*delegate).as_ref();
     let selector = sel!(applicationShouldHandleReopen:hasVisibleWindows:);
-    let protocol = <dyn NSApplicationDelegate>::protocol().unwrap();
+    // AppKit may not publish NSApplicationDelegate protocol metadata. Encode
+    // BOOL, self, _cmd, NSApplication *, BOOL directly using the target ABI.
+    let types = std::ffi::CString::new(format!("{0}@:@{0}", Bool::ENCODING))
+        .expect("Objective-C method encoding");
     let reopen = RcBlock::new(move |_: &AnyObject, _: &NSApplication, _: Bool| {
         let _ = sender.unbounded_send(Event::Show);
         Bool::NO
@@ -67,10 +70,9 @@ fn listen_for_reopen(sender: mpsc::UnboundedSender<Event>) {
     // SAFETY: The runtime copies the block. Its parameters are the delegate
     // and the two method arguments, with BOOL matching AppKit on each CPU.
     unsafe {
-        let method = ffi::protocol_getMethodDescription(protocol, selector, Bool::NO, Bool::YES);
         let class = std::ptr::from_ref(object.class()).cast_mut();
         let imp = ffi::imp_implementationWithBlock(RcBlock::as_ptr(&reopen).cast());
-        if !ffi::class_addMethod(class, selector, imp, method.types).as_bool() {
+        if !ffi::class_addMethod(class, selector, imp, types.as_ptr()).as_bool() {
             ffi::imp_removeBlock(imp);
         }
     }
