@@ -1272,6 +1272,17 @@ impl AppCore {
         self.snapshot()
     }
 
+    fn backup_configuration(&self, label: &str, accelerating: bool) -> Result<(), String> {
+        if let Err(error) = backup_file(&self.paths.gitconfig, &self.paths.backups, label) {
+            // Never prevent a return to direct Git access because the backup failed.
+            if accelerating {
+                return Err(error);
+            }
+            self.log("ERROR", &format!("配置备份失败：{error}"));
+        }
+        Ok(())
+    }
+
     fn write_configuration(
         &self,
         settings: &mut Settings,
@@ -1362,11 +1373,7 @@ impl AppCore {
                 ValidationEnvironment::ManagedConfigOnly,
             )?;
         }
-        let _ = backup_file(
-            &self.paths.gitconfig,
-            &self.paths.backups,
-            "gitboost.gitconfig",
-        );
+        self.backup_configuration("gitboost.gitconfig", settings.acceleration_enabled)?;
         // Effective validation includes the managed file explicitly. Leave the
         // user's include order untouched until all local writes have succeeded.
         with_rollback(&[&self.paths.gitconfig, &self.paths.settings], || {
@@ -1518,11 +1525,7 @@ impl AppCore {
         settings.current_node_id = None;
         let content =
             git::build_config(&settings, None, &[], Some(&self.paths.trace_socket), None)?;
-        let _ = backup_file(
-            &self.paths.gitconfig,
-            &self.paths.backups,
-            "before-restore.gitconfig",
-        );
+        self.backup_configuration("before-restore.gitconfig", false)?;
         with_rollback(&[&self.paths.gitconfig, &self.paths.settings], || {
             atomic_write(&self.paths.gitconfig, content.as_bytes())?;
             settings.last_applied_at = Some(Utc::now());
@@ -4865,6 +4868,25 @@ pub(crate) mod tests {
         };
         let routed = resolve();
         assert_ne!(routed, repo);
+        // A real I/O error must roll back route changes. Restoring direct access
+        // must still work even though the backup directory remains unusable.
+        let saved = root.join("saved-backups");
+        fs::rename(&core.paths.backups, &saved).unwrap();
+        fs::write(&core.paths.backups, b"blocked").unwrap();
+        assert!(core.add_route("rust-lang/regex").is_err());
+        assert_eq!(core.snapshot().unwrap().routes.len(), 1);
+        assert_eq!(resolve(), routed);
+        core.restore_git_config().unwrap();
+        assert_eq!(resolve(), repo);
+        assert!(
+            fs::read_to_string(core.paths.logs.join("gitboost.log"))
+                .unwrap()
+                .contains("配置备份失败")
+        );
+        fs::remove_file(&core.paths.backups).unwrap();
+        fs::rename(&saved, &core.paths.backups).unwrap();
+        core.set_acceleration(true, false).unwrap();
+        assert_eq!(resolve(), routed);
         let managed = fs::read_to_string(&core.paths.gitconfig).unwrap();
         fs::write(
             &core.paths.gitconfig,

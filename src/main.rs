@@ -652,7 +652,10 @@ impl App {
     }
 
     fn finish(&mut self, completion: Completion) -> Task<Message> {
-        self.progress = None;
+        // A full probe during first activation also satisfies a deferred tick.
+        if self.progress.take().is_some() && completion.result.is_ok() {
+            self.check_pending = false;
+        }
         let job = self.busy.take();
         #[cfg(any(windows, target_os = "macos"))]
         if matches!(job, Some(Job::Login(_))) {

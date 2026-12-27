@@ -156,6 +156,22 @@ fn background_check_waits_for_dialog_and_rechecks_settings_when_idle() {
     }
 }
 
+#[tokio::test]
+async fn scheduled_check_runs_after_a_snapshot_finishes() {
+    use iced::futures::StreamExt;
+    let (_dir, mut app) = setup();
+    let mut load = iced_runtime::task::into_stream(app.update(Message::Run(Job::Load))).unwrap();
+    let _ = app.update(Message::Run(Job::CheckPool));
+    assert!(matches!(app.busy, Some(Job::Load)));
+    while let Some(action) = load.next().await {
+        if let iced_runtime::Action::Output(message) = action {
+            let _ = app.update(message);
+        }
+    }
+    assert!(matches!(app.busy, Some(Job::CheckPool)));
+    assert!(!app.check_pending);
+}
+
 #[test]
 fn disabling_background_checks_cancels_pending_discovery() {
     let (_dir, mut app) = setup();

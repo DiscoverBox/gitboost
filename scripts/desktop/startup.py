@@ -33,6 +33,24 @@ def consent_button(pid):
     return x, y + (29 if compare.WIN else 0)
 
 
+def check_columns(path):
+    # Find the two full-width rules enclosing the three diagnostics columns.
+    # In a narrow window the path used to paint across the second divider.
+    screen = Image.open(path).convert('RGB')
+    rules = []
+    for y in range(screen.height // 2):
+        ink = [x for x in range(screen.width // 4, screen.width - 12)
+               if screen.getpixel((x, y))[0] < 250]
+        if len(ink) > screen.width // 2 and (not rules or y > rules[-1] + 5):
+            rules.append(y)
+            if len(rules) == 2:
+                break
+    assert len(rules) == 2, 'diagnostics columns missing'
+    divider = ink[0] + (ink[-1] - ink[0]) * 2 // 3
+    gutter = screen.crop((divider - 6, rules[0], divider + 6, rules[1]))
+    assert gutter.getextrema()[0][0] > 180, 'configuration path crosses the divider'
+
+
 def quit_app(proc):
     if compare.WIN:
         ui.tray_click(proc.pid, right=True)
@@ -90,6 +108,7 @@ def exercise(profile, work, hold):
             ui.click(pid, -inset - 36, 121)
             time.sleep(3)
             ui.capture(pid, 'GitBoost-diagnostics')
+            check_columns(compare.ROOT / 'GitBoost-diagnostics.png')
         quit_app(proc)
         assert resolve() == url, 'normal exit left a stale discovery route'
         assert git_output(work, env, 'ls-remote', url, 'HEAD').endswith('\tHEAD')
