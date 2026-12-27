@@ -177,7 +177,7 @@ fn serve(app: impl Desktop, socket: Socket, runtime: tokio::runtime::Handle) -> 
             || (next >= nodes.len() && !direct);
         let proceed = app
             .core()
-            .record_attempt(&repository, node, discovered, &result, total)
+            .record_attempt(&repository, node, nodes.get(next), discovered, &result, total)
             .map_err(io::Error::other)?;
         if let Some(node) = node.filter(|_| result.outcome.recheck()) {
             usage::start_recheck(app.clone(), node.id.clone(), true);

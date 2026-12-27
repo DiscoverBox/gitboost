@@ -577,11 +577,12 @@ impl AppCore {
                 return Ok(Plan::Direct { task });
             };
             let public = cache.readable(repository.to_owned(), false).await;
+            let _guard = self.lock.lock();
             let current = self.settings()?;
             if !self.retry_enabled(&current) {
                 return Ok(Plan::Passthrough);
             }
-            if !public || !current.discovery_active() {
+            if !public || !current.discovery_active() || !self.node_still_enabled(&nodes[0])? {
                 return Ok(Plan::Direct { task });
             }
         }
@@ -600,10 +601,18 @@ impl AppCore {
             && !self.exiting.load(Ordering::Relaxed)
     }
 
+    // A plan fixes the order, but each new transfer still needs an enabled destination.
+    fn node_still_enabled(&self, planned: &NodeDefinition) -> Result<bool, String> {
+        Ok(self.nodes()?.iter().any(|n| {
+            n.enabled && n.id == planned.id && n.rewrite_base == planned.rewrite_base
+        }))
+    }
+
     pub(crate) fn record_attempt(
         &self,
         repository: &str,
         node: Option<&NodeDefinition>,
+        next_node: Option<&NodeDefinition>,
         discovered: bool,
         result: &Attempt,
         duration_ms: u64,
@@ -633,7 +642,11 @@ impl AppCore {
             && self.retry_enabled(&settings)
             && (settings.route_scope == RouteScope::Global
                 || listed
-                || (discovered && settings.discovery_active()));
+                || (discovered && settings.discovery_active()))
+            && match next_node {
+                Some(next) => self.node_still_enabled(next)?,
+                None => true,
+            };
         if !proceed && settings.usage_logging_enabled {
             let event = UsageEvent {
                 id: result.task.clone(),
@@ -923,12 +936,7 @@ impl AppCore {
         let after = {
             let _guard = self.lock.lock();
             let current = self.settings()?;
-            if !current.acceleration_enabled
-                || !self
-                    .nodes()?
-                    .iter()
-                    .any(|n| n.id == node_id && n.enabled && n.rewrite_base == node.rewrite_base)
-            {
+            if !current.acceleration_enabled || !self.node_still_enabled(&node)? {
                 return Ok(FailoverOutcome::Skipped);
             }
             if smart
@@ -2468,7 +2476,7 @@ pub(crate) mod tests {
             finished: false,
         };
         assert!(core
-            .record_attempt(repo, Some(&nodes[3]), false, &attempt, 30001)
+            .record_attempt(repo, Some(&nodes[3]), Some(&nodes[0]), false, &attempt, 30001)
             .unwrap());
         assert!(core.usage_log().unwrap().events.is_empty());
         assert_eq!(ids(first), ["four", "one", "two"]);
@@ -2519,7 +2527,7 @@ pub(crate) mod tests {
             Plan::Passthrough
         ));
         assert!(!core
-            .record_attempt(repo, Some(&nodes[3]), false, &attempt, 30001)
+            .record_attempt(repo, Some(&nodes[3]), Some(&nodes[0]), false, &attempt, 30001)
             .unwrap());
     }
 

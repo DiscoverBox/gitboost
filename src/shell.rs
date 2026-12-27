@@ -201,26 +201,31 @@ impl Entries {
         } else {
             String::from_utf8(bytes.to_vec()).map_err(|_| "不支持此启动文件的编码，未修改")?
         };
-        let eol = if text.contains("\r\n") || (cfg!(windows) && text.is_empty()) {
-            "\r\n"
-        } else {
-            "\n"
-        };
         if mode != Mode::Enable && !text.contains(MARKER) && !text.contains(END) {
             return Ok(bytes.to_vec());
         }
+        let eol = match text.split_once(MARKER) {
+            Some((_, rest)) if rest.starts_with("\r\n") => "\r\n",
+            None if text.contains("\r\n") || (cfg!(windows) && text.is_empty()) => "\r\n",
+            _ => "\n",
+        };
+        let mut range = text.len()..text.len();
         for old in [Mode::Enable, Mode::Explicit] {
             let block = self.block(path, old)?.replace('\n', eol);
             if let Some(i) = text.find(&block) {
-                text.replace_range(i..i + block.len(), "");
+                range = i..i + block.len();
                 break;
             }
         }
-        if text.contains(MARKER) || text.contains(END) {
+        let (before, after) = (&text[..range.start], &text[range.end..]);
+        if [before, after]
+            .iter()
+            .any(|s| s.contains(MARKER) || s.contains(END))
+        {
             return Err("接入块已改动或属于其他安装".into());
         }
         if mode == Mode::Enable
-            && text.lines().any(|line| {
+            && before.lines().chain(after.lines()).any(|line| {
                 let s = line.trim_start().to_ascii_lowercase();
                 ["git", "gitboost"].iter().any(|name| {
                     s.starts_with(&format!("alias {name}="))
@@ -235,7 +240,17 @@ impl Entries {
         {
             return Err("存在同名 Git 函数或别名".into());
         }
-        text.push_str(&self.block(path, mode)?.replace('\n', eol));
+        // The block's leading newline may now separate two user commands.
+        let replacement = if mode == Mode::Remove
+            && !before.trim_start_matches('\u{feff}').is_empty()
+            && !before.ends_with('\n')
+            && !after.is_empty()
+        {
+            eol.to_owned()
+        } else {
+            self.block(path, mode)?.replace('\n', eol)
+        };
+        text.replace_range(range, &replacement);
         Ok(if wide {
             text.encode_utf16().flat_map(u16::to_le_bytes).collect()
         } else {
@@ -474,6 +489,75 @@ fn git_bash() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_runs_commands_appended_after_smart_clone_during_disable_and_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let entries = Entries {
+            desktop: env::current_exe().unwrap(),
+            root: dir.path().into(),
+            profiles: vec![],
+            created: vec![],
+        };
+        #[cfg(unix)]
+        let (profile, command, eol) = (dir.path().join(".bashrc"), "printf works", "\n");
+        #[cfg(windows)]
+        let (profile, command, eol) = (
+            dir.path().join("profile.ps1"),
+            "[Console]::Write('works')",
+            "\r\n",
+        );
+        let edit = |mode| {
+            let bytes = fs::read(&profile).unwrap();
+            let updated = entries.update_profile(&profile, &bytes, mode).unwrap();
+            replace(&profile, &updated).unwrap();
+        };
+        let check = || {
+            #[cfg(unix)]
+            let output = Command::new("/bin/bash")
+                .args(["--noprofile", "--norc"])
+                .arg(&profile)
+                .output()
+                .unwrap();
+            #[cfg(windows)]
+            let output = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command"])
+                .arg(fs::read_to_string(&profile).unwrap())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(output.stdout, b"works");
+        };
+        for ending in ["", eol] {
+            let original = format!("# profile{eol}# existing{ending}");
+            for disable in [true, false] {
+                fs::write(&profile, &original).unwrap();
+                edit(Mode::Enable);
+                let enabled = fs::read_to_string(&profile).unwrap();
+                if disable {
+                    edit(Mode::Explicit);
+                }
+                edit(Mode::Remove);
+                assert_eq!(fs::read(&profile).unwrap(), original.as_bytes());
+
+                let appended = format!("{enabled}{command}{eol}");
+                fs::write(&profile, &appended).unwrap();
+                if disable {
+                    edit(Mode::Explicit);
+                    check();
+                    edit(Mode::Enable);
+                    assert_eq!(fs::read_to_string(&profile).unwrap(), appended);
+                    edit(Mode::Explicit);
+                }
+                edit(Mode::Remove);
+                assert_eq!(
+                    fs::read_to_string(&profile).unwrap(),
+                    format!("# profile{eol}# existing{eol}{command}{eol}")
+                );
+                check();
+            }
+        }
+    }
 
     #[test]
     fn startup_edits_preserve_login_selection_encoding_and_user_changes() {

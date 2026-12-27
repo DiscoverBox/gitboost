@@ -231,20 +231,13 @@ fn external_changes_update_the_ui_without_overwriting_in_flight_work() {
     assert!(!app.reload_pending);
 }
 
-#[test]
-fn system_git_enable_and_restore_preserve_existing_config() {
-    use gitboost::git;
-    use std::{fs, process::Command};
-
-    // Run in a child so other tests and the developer's actual Git profile are unaffected.
+// Run in a child so other tests and the developer's actual Git profile are unaffected.
+fn isolated_git_config() -> Option<PathBuf> {
     const MARKER: &str = "GITBOOST_ICED_TEST_HOME";
     let Some(home) = std::env::var_os(MARKER) else {
         let dir = tempfile::tempdir().unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "tests::system_git_enable_and_restore_preserve_existing_config",
-            ])
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
             .current_dir(dir.path())
             .env(MARKER, dir.path())
             .env("HOME", dir.path())
@@ -254,29 +247,115 @@ fn system_git_enable_and_restore_preserve_existing_config() {
             .status()
             .unwrap();
         assert!(status.success());
-        return;
+        return None;
     };
     let global = Path::new(&home).join("test.gitconfig");
     assert_eq!(
         std::env::var_os("GIT_CONFIG_GLOBAL").as_deref(),
         Some(global.as_os_str())
     );
-    let original = "[test]\n\tkeep = true\n";
-    fs::write(&global, original).unwrap();
-    let (dir, mut app) = setup();
-    app.services.system_git = true;
-    let health = HealthSummary {
+    Some(global)
+}
+
+fn available_health() -> HealthSummary {
+    HealthSummary {
         status: NodeStatus::Available,
         in_auto_pool: true,
         attempt_count: 1,
         success_count: 1,
         ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_checks_the_next_planned_node_and_finalizes_revoked_tasks() {
+    use gitboost::control::{self, Attempt, Outcome, Plan};
+    use std::{collections::HashMap, fs};
+
+    let Some(_) = isolated_git_config() else {
+        return;
     };
+    let (dir, app) = setup();
+    let core = &app.services.core;
+    core.import_nodes("https://a.example\nhttps://b.example\nhttps://c.example\nhttps://d.example")
+        .unwrap();
+    let mut health = HashMap::new();
+    for entry in core.snapshot().unwrap().nodes {
+        if !entry.node.built_in {
+            health.insert(entry.node.id, available_health());
+        }
+    }
+    fs::write(
+        dir.path().join("health.json"),
+        serde_json::to_vec(&health).unwrap(),
+    )
+    .unwrap();
+    core.set_route_scope(RouteScope::Global, false).unwrap();
+    core.acknowledge_consent().unwrap();
+    core.set_acceleration(true, false).unwrap();
+    core.set_smart_retry(true).unwrap();
+    control::start(app.services.clone()).unwrap();
+
+    for delete in [false, true] {
+        let (socket, plan) = control::request_plan(dir.path(), TEST_REPOSITORY.into()).unwrap();
+        let Plan::Accelerated { task, nodes, .. } = plan else {
+            panic!("{plan:?}")
+        };
+        let report = |index: usize| {
+            control::report(
+                &socket,
+                Attempt {
+                    task: task.clone(),
+                    number: index as u8 + 1,
+                    node_id: Some(nodes[index].id.clone()),
+                    outcome: Outcome::Limited,
+                    exit_code: 128,
+                    duration_ms: 17,
+                    finished: false,
+                },
+            )
+            .unwrap()
+        };
+        let index = if delete {
+            core.delete_node(&nodes[1].id).unwrap();
+            0
+        } else {
+            // Changing the current route must not invalidate the next enabled candidate.
+            core.set_node_enabled(&nodes[0].id, false).unwrap();
+            assert!(report(0));
+            assert!(core.usage_log().unwrap().events.is_empty());
+            core.set_node_enabled(&nodes[2].id, false).unwrap();
+            1
+        };
+        assert!(!report(index));
+        let log = core.usage_log().unwrap();
+        let mut events = log.events.iter().filter(|e| e.id == task);
+        let event = events.next().unwrap();
+        assert_eq!(event.attempts, Some(index as u8 + 1));
+        assert_eq!(event.duration_ms, 17 * (index as u64 + 1));
+        assert_eq!(event.exit_code, 128);
+        assert!(events.next().is_none());
+    }
+    core.restore_git_config().unwrap();
+}
+
+#[test]
+fn system_git_enable_and_restore_preserve_existing_config() {
+    use gitboost::git;
+    use std::{fs, process::Command};
+
+    let Some(global) = isolated_git_config() else {
+        return;
+    };
+    let original = "[test]\n\tkeep = true\n";
+    fs::write(&global, original).unwrap();
+    let (dir, mut app) = setup();
+    app.services.system_git = true;
     fs::write(
         dir.path().join("health.json"),
         serde_json::to_vec(&std::collections::HashMap::from([(
             FASTGIT_REWRITE_BASE,
-            health,
+            available_health(),
         )]))
         .unwrap(),
     )
