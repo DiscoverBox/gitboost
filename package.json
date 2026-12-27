@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "clean": "node scripts/clean.mjs",
     "preview": "vite preview",
     "test": "vitest run",
     "test:scripts": "node --test scripts/*.test.mjs",
