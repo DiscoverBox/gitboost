@@ -29,7 +29,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm run test:scripts
+      - name: Test scripts
+        shell: bash
+        run: |
+          # Surface failing TAP assertions in the GitHub checks summary.
+          npm run test:scripts 2>&1 | sed -E '/^not ok /,/^  \.\.\./{ /^not ok |^  (location|error|actual|expected|code): |^    [^ ]/s/^/::error::/; }'
       - run: cargo test --locked
       - name: Verify Windows tray relaunch with two real processes
         if: runner.os == 'Windows'
