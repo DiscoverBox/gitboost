@@ -148,7 +148,7 @@ def mac_tray_focus(proc, report):
         wait_for(lambda: ui.foreground(other.pid), 'other app after minimize')
         assert check(proc, False) and not ui.application(pid).isHidden()
         wake('minimized behind another app')
-        ui.command_h()
+        ui.command_key(4)  # Cmd+H
         wait_for(lambda: check(proc, False) and ui.application(pid).isHidden(), 'GitBoost received Cmd+H')
         wake('hidden')
     finally:
@@ -269,6 +269,9 @@ def soak(result):
         wait_for(lambda: check(proc, False), 'close after idle')
         assert ui.tray(proc.pid)
         result['reopened'] = True
+        assert result['trayChecks'] == 121 and result['cycles'] == 25
+        assert result['memory']['idle30min']['completedCycles'] == 10
+        assert result['memory']['idle120min']['completedCycles'] == 25
     finally:
         path.write_text(json.dumps(result, indent=2))
         stop(proc)

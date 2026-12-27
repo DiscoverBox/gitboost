@@ -944,7 +944,15 @@ impl App {
         ));
         let item = |name: &str, value: &str, detail: &str| {
             container(
-                column![hint(name), bold(value, 13), label(detail, 10).color(MUTED)].spacing(8),
+                column![
+                    hint(name),
+                    bold(value, 13),
+                    label(detail, 10)
+                        .color(MUTED)
+                        .width(Fill)
+                        .wrapping(iced::widget::text::Wrapping::Glyph)
+                ]
+                .spacing(8),
             )
             .width(Fill)
             .padding(17)
@@ -996,11 +1004,11 @@ impl App {
                         })
                 )
             ]
-            .height(118),
+            .height(iced::Length::Shrink),
             line(),
             section(
                 "仓库检查",
-                "可选。检查你主动指定的本地仓库是否设置了显式 pushurl。",
+                "选择本地仓库，检查 origin 的读取、推送和显式 pushurl。留空时使用示例地址。",
                 space()
             ),
             path_row
@@ -1024,10 +1032,13 @@ impl App {
                     ),
                 ))
                 .push(
-                    container(label(&report.report_text, 12))
-                        .width(Fill)
-                        .padding(16)
-                        .style(panel),
+                    container(
+                        label(&report.report_text, 12)
+                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                    )
+                    .width(Fill)
+                    .padding(16)
+                    .style(panel),
                 );
         }
         page.into()

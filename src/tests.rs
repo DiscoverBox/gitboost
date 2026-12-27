@@ -141,6 +141,22 @@ fn native_picker_cancel_and_stale_results_do_not_mutate_state() {
 }
 
 #[test]
+fn background_check_waits_for_dialog_and_rechecks_settings_when_idle() {
+    let (_dir, mut app) = setup();
+    for minutes in [0, 60] {
+        let _ = app.update(Message::Run(Job::Acceleration(true)));
+        assert!(matches!(app.dialog, Some(Dialog::Consent)));
+        let _ = app.update(Message::Run(Job::CheckPool));
+        let _ = app.update(Message::Run(Job::CheckPool));
+        assert!(app.check_pending && app.busy.is_none());
+        app.snapshot.as_mut().unwrap().settings.health_check_minutes = minutes;
+        let _ = app.update(Message::Cancel);
+        assert!(!app.check_pending);
+        assert_eq!(matches!(app.busy, Some(Job::CheckPool)), minutes > 0);
+    }
+}
+
+#[test]
 fn disabling_background_checks_cancels_pending_discovery() {
     let (_dir, mut app) = setup();
     app.snapshot.as_mut().unwrap().settings.health_check_minutes = 0;
@@ -376,12 +392,18 @@ fn changing_download_resets_failed_attempts() {
 #[test]
 fn consent_error_refreshes_the_snapshot_and_stays_visible() {
     let (_dir, mut app) = setup();
+    app.apply_snapshot(
+        app.services
+            .core
+            .set_auto_discover_public_repos(false)
+            .unwrap(),
+    );
     let _ = app.run(Job::Acceleration(true));
     assert!(matches!(app.dialog, Some(Dialog::Consent)));
     let _ = app.run(Job::Consent);
     assert!(app.dialog.is_none());
     let result = Job::Consent.execute(&app.services, |_, _| {});
-    assert!(result.is_err()); // no healthy nodes yet
+    assert!(result.is_err()); // manual mode with an empty list
     let _ = app.finish(Completion {
         result,
         snapshot: Some(app.services.core.snapshot().unwrap()),

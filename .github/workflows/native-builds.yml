@@ -97,6 +97,9 @@ jobs:
         run: |
           cargo test --release --locked --target ${{ matrix.target }}
           python -m unittest discover -s scripts/desktop
+      - name: Check first activation, delayed health checks and normal exit
+        if: inputs.live
+        run: python -u scripts/desktop/startup.py
       - name: Test tray, login registration and ten window cycles
         run: python -u scripts/desktop/compare.py
       - name: Check Start menu or LaunchServices and directory picker

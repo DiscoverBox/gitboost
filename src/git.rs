@@ -852,6 +852,47 @@ fn effective_urls_with_environment(
     ))
 }
 
+// Read the selected repository in place, without injecting our managed file.
+// Local config, conditional includes and explicit push URLs all affect Git's answer.
+pub fn origin_urls(path: &Path) -> Result<(String, String, String), String> {
+    let timeout = Duration::from_secs(5);
+    let original = run_git(
+        ["config", "--get-all", "remote.origin.url"],
+        Some(path),
+        timeout,
+    )?;
+    if !original.status.success() {
+        return Err("无法读取该仓库的 origin 地址".into());
+    }
+    let fetch = run_git(["remote", "get-url", "origin"], Some(path), timeout)?;
+    let push = run_git(
+        ["remote", "get-url", "--push", "--all", "origin"],
+        Some(path),
+        timeout,
+    )?;
+    if !fetch.status.success() || !push.status.success() {
+        return Err("无法解析该仓库的 origin 有效地址".into());
+    }
+    Ok((
+        report_urls(&original.stdout),
+        report_urls(&fetch.stdout),
+        report_urls(&push.stdout),
+    ))
+}
+
+fn report_urls(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(|line| {
+            if line.contains("://") && Url::parse(line).is_err() {
+                return "[redacted]".into();
+            }
+            redact_path(&sanitize_url(line))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub fn explicit_push_url(repository_path: &Path) -> Result<Option<String>, String> {
     if !repository_path.exists() {
         return Err("仓库路径不存在".into());
@@ -870,20 +911,18 @@ pub fn explicit_push_url(repository_path: &Path) -> Result<Option<String>, Strin
             "-C",
             path.as_ref(),
             "config",
-            "--get",
+            "--get-all",
             "remote.origin.pushurl",
         ],
         None,
         Duration::from_secs(5),
     )?;
     if output.status.success() {
-        Ok(Some(sanitize_url(
-            String::from_utf8_lossy(&output.stdout).trim(),
-        )))
+        Ok(Some(report_urls(&output.stdout)))
     } else if output.status.code() == Some(1) {
         Ok(None)
     } else {
-        Err(command_error(&output))
+        Err("无法读取 origin 的显式推送地址".into())
     }
 }
 

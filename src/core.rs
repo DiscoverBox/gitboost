@@ -194,8 +194,7 @@ impl AppCore {
             "corrupt-settings.json",
         )?;
         if settings_rebuilt {
-            let _ = append_log(
-                &self.paths.logs,
+            self.log(
                 "ERROR",
                 "corrupt settings.json quarantined and rebuilt with safe defaults",
             );
@@ -220,8 +219,7 @@ impl AppCore {
             "corrupt-health.json",
         )?;
         if health_rebuilt {
-            let _ = append_log(
-                &self.paths.logs,
+            self.log(
                 "ERROR",
                 "corrupt or legacy health.json quarantined and rebuilt",
             );
@@ -232,8 +230,7 @@ impl AppCore {
             "corrupt-routes.json",
         )?;
         if routes_rebuilt {
-            let _ = append_log(
-                &self.paths.logs,
+            self.log(
                 "ERROR",
                 "corrupt routes.json quarantined and rebuilt with an empty allowlist",
             );
@@ -248,7 +245,15 @@ impl AppCore {
     }
 
     fn initialize_node_files(&self, settings: &mut Settings) -> Result<(), String> {
-        let custom_corrupt = self.paths.nodes.exists() && self.custom_nodes().is_err();
+        let mut custom = load_json::<Vec<NodeDefinition>>(&self.paths.nodes);
+        let custom_corrupt = match &mut custom {
+            Ok(nodes) => {
+                let original_len = nodes.len();
+                nodes.retain(Self::valid_custom_node);
+                nodes.len() != original_len
+            }
+            Err(_) => true,
+        };
         let system_corrupt = self.paths.system_nodes.exists()
             && load_json::<Vec<String>>(&self.paths.system_nodes)
                 .and_then(normalize_system_urls)
@@ -268,14 +273,13 @@ impl AppCore {
             settings.acceleration_enabled = false;
             settings.current_node_id = None;
             atomic_write_json(&self.paths.settings, settings)?;
-            let _ = append_log(
-                &self.paths.logs,
+            self.log(
                 "ERROR",
                 "corrupt node list backed up, acceleration disabled",
             );
         }
         if custom_corrupt || !self.paths.nodes.exists() {
-            atomic_write_json(&self.paths.nodes, &Vec::<NodeDefinition>::new())?;
+            atomic_write_json(&self.paths.nodes, &custom.unwrap_or_default())?;
         }
         if system_corrupt || !self.paths.system_nodes.exists() {
             atomic_write_json(
@@ -289,8 +293,18 @@ impl AppCore {
     pub(crate) fn settings(&self) -> Result<Settings, String> {
         load_json(&self.paths.settings)
     }
+    fn valid_custom_node(node: &NodeDefinition) -> bool {
+        !node.built_in
+            && !node.id.trim().is_empty()
+            && normalize_rewrite_base(&node.rewrite_base).as_ref() == Ok(&node.rewrite_base)
+    }
+
     fn custom_nodes(&self) -> Result<Vec<NodeDefinition>, String> {
-        load_json(&self.paths.nodes)
+        let nodes = load_json::<Vec<NodeDefinition>>(&self.paths.nodes)?;
+        if !nodes.iter().all(Self::valid_custom_node) {
+            return Err("自定义线路文件有无效节点，请重启以备份并修复".into());
+        }
+        Ok(nodes)
     }
     fn nodes(&self) -> Result<Vec<NodeDefinition>, String> {
         let mut nodes = self.custom_nodes()?;
@@ -385,8 +399,7 @@ impl AppCore {
             }
             Ok(())
         })?;
-        let _ = append_log(
-            &self.paths.logs,
+        self.log(
             "INFO",
             &format!("system node catalog refreshed: nodes={}", urls.len()),
         );
@@ -401,12 +414,11 @@ impl AppCore {
     }
 
     pub fn system_node_refresh_failed(&self, message: &str) {
-        let _ = append_log(&self.paths.logs, "ERROR", message);
+        self.log("ERROR", message);
     }
 
     pub fn configuration_refresh_failed(&self, message: &str) {
-        let _ = append_log(
-            &self.paths.logs,
+        self.log(
             "ERROR",
             &format!("startup configuration refresh failed: {message}"),
         );
@@ -418,11 +430,24 @@ impl AppCore {
 
     pub fn usage_listener_failed(&self, message: &str) {
         self.set_usage_listening(false);
-        let _ = append_log(&self.paths.logs, "ERROR", message);
+        self.log("ERROR", message);
     }
 
     pub fn usage_connection_failed(&self, message: &str) {
-        let _ = append_log(&self.paths.logs, "ERROR", message);
+        self.log("ERROR", message);
+    }
+
+    fn log(&self, level: &str, event: &str) {
+        if level != "ERROR" {
+            let Ok(settings) = self.settings() else {
+                return;
+            };
+            if settings.log_level == "error" || (level == "DEBUG" && settings.log_level != "debug")
+            {
+                return;
+            }
+        }
+        let _ = append_log(&self.paths.logs, level, event);
     }
 
     pub fn snapshot(&self) -> Result<AppSnapshot, String> {
@@ -447,14 +472,32 @@ impl AppCore {
         } else {
             Ok(None)
         };
+        let selected = nodes
+            .iter()
+            .find(|entry| {
+                entry.node.enabled && Some(&entry.node.id) == settings.current_node_id.as_ref()
+            })
+            .map(|entry| &entry.node);
         let routing_active = settings.acceleration_enabled
             && settings.has_consent()
             && registered
+            && (!settings.requires_routes() || !routes.is_empty())
+            && git::build_config(
+                &settings,
+                selected,
+                &routes,
+                Some(&self.paths.trace_socket),
+                port,
+            )
+            .is_ok_and(|expected| {
+                fs::read_to_string(&self.paths.gitconfig)
+                    .is_ok_and(|installed| installed == expected)
+            })
             && (!settings.discovery_requested() || (port.is_some() && check.is_ok()));
         let discovery_warning = match check {
             Err(error) => Some(error),
             Ok(_) if settings.discovery_active() && !routing_active => {
-                Some("自动发现服务未接入，清单外仓库将直连 GitHub。请重新开启加速。".into())
+                Some("自动发现配置未完全生效，请重新开启加速。".into())
             }
             Ok(warning) => warning,
         };
@@ -563,7 +606,7 @@ impl AppCore {
                         id: Uuid::new_v4().to_string(),
                         name: name.trim().chars().take(80).collect(),
                         rewrite_base: base.clone(),
-                        enabled: true,
+                        enabled: item.enabled,
                         built_in: false,
                     });
                     known.insert(base);
@@ -576,8 +619,7 @@ impl AppCore {
             }
         }
         atomic_write_json(&self.paths.nodes, &nodes)?;
-        let _ = append_log(
-            &self.paths.logs,
+        self.log(
             "INFO",
             &format!(
                 "node import completed: imported={imported}, duplicates={duplicates}, rejected={}",
@@ -612,6 +654,7 @@ impl AppCore {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct ExportNode<'a> {
+            enabled: bool,
             name: &'a str,
             rewrite_base: &'a str,
         }
@@ -621,6 +664,7 @@ impl AppCore {
             nodes: nodes
                 .iter()
                 .map(|node| ExportNode {
+                    enabled: node.enabled,
                     name: &node.name,
                     rewrite_base: &node.rewrite_base,
                 })
@@ -668,8 +712,7 @@ impl AppCore {
             .ok_or_else(|| "节点不存在".to_string())?;
         let previous = self.health()?.remove(node_id).unwrap_or_default();
         let tested = test(&node, &previous);
-        let _ = append_log(
-            &self.paths.logs,
+        self.log(
             "INFO",
             &format!(
                 "node test completed: id={}, status={:?}",
@@ -754,7 +797,7 @@ impl AppCore {
                 format!("automatic failover restored direct routing: previous={node_id}")
             }
         };
-        let _ = append_log(&self.paths.logs, "INFO", &message);
+        self.log("INFO", &message);
         Ok(outcome)
     }
 
@@ -848,6 +891,7 @@ impl AppCore {
     ) -> Result<Vec<NodeEntry>, String> {
         let nodes = self.nodes()?;
         let live_ids: HashSet<&str> = nodes.iter().map(|node| node.id.as_str()).collect();
+        self.log("DEBUG", &format!("node probes completed: {}", tested.len()));
         let tested_ids: HashSet<String> =
             tested.iter().map(|(node_id, _)| node_id.clone()).collect();
         let mut next_health = self.health()?;
@@ -1021,6 +1065,39 @@ impl AppCore {
         git::external_trace2_target(&self.paths.gitconfig)
     }
 
+    fn check_enable(&self, settings: &Settings, replace_trace2_target: bool) -> Result<(), String> {
+        if git::git_version().is_none() {
+            return Err("未检测到系统 Git".into());
+        }
+        if !settings.has_consent() {
+            return Err("首次开启加速前，请在 GitBoost 窗口中确认隐私提示".into());
+        }
+        if settings.requires_routes() && self.routes()?.is_empty() {
+            return Err("仅加速清单为空，请先加入公开仓库或开启自动发现".into());
+        }
+        if !replace_trace2_target && git::external_trace2_target(&self.paths.gitconfig)?.is_some() {
+            return Err("检测到其他工具正在使用 Git Trace2，请在 GitBoost 窗口中选择保留现有配置或切换到 GitBoost".into());
+        }
+        Ok(())
+    }
+
+    pub fn enable_with_progress(
+        &self,
+        replace_trace2_target: bool,
+        progress: impl Fn(usize, usize) + Sync,
+    ) -> Result<AppSnapshot, String> {
+        if git::choose_node(&self.node_pairs()?).is_none() {
+            let settings = self.settings()?;
+            self.check_enable(&settings, replace_trace2_target)?;
+            if settings.discovery_requested() {
+                git::check_discovery_environment(None)?;
+            }
+            // Network probes run outside the configuration lock. Recheck on commit.
+            self.test_all_nodes_or_join_with_progress(progress)?;
+        }
+        self.set_acceleration(true, replace_trace2_target)
+    }
+
     pub fn set_acceleration(
         &self,
         enabled: bool,
@@ -1028,22 +1105,8 @@ impl AppCore {
     ) -> Result<AppSnapshot, String> {
         let _guard = self.lock.lock();
         let mut settings = self.settings()?;
-        if enabled && git::git_version().is_none() {
-            return Err("未检测到系统 Git".into());
-        }
-        if enabled && !settings.has_consent() {
-            return Err("首次开启加速前，请在 GitBoost 窗口中确认隐私提示".into());
-        }
-        if enabled && settings.requires_routes() && self.routes()?.is_empty() {
-            return Err("仅加速清单为空，请先加入公开仓库或开启自动发现".into());
-        }
-        if enabled
-            && !replace_trace2_target
-            && git::external_trace2_target(&self.paths.gitconfig)?.is_some()
-        {
-            return Err("检测到其他工具正在使用 Git Trace2，请在 GitBoost 窗口中选择保留现有配置或切换到 GitBoost".into());
-        }
         if enabled {
+            self.check_enable(&settings, replace_trace2_target)?;
             settings.acceleration_enabled = true;
         } else {
             settings.current_node_id = None;
@@ -1331,8 +1394,7 @@ impl AppCore {
         if pending.is_some() || discovery_port.is_none() {
             *active = pending;
         }
-        let _ = append_log(
-            &self.paths.logs,
+        self.log(
             "INFO",
             &format!(
                 "git configuration applied: enabled={}, scope={:?}",
@@ -1380,8 +1442,7 @@ impl AppCore {
         let pairs = self.node_pairs()?;
         let routes = self.routes()?;
         self.write_configuration(&mut settings, &pairs, &routes)?;
-        let _ = append_log(
-            &self.paths.logs,
+        self.log(
             "INFO",
             if enabled {
                 "sanitized usage audit enabled"
@@ -1445,11 +1506,7 @@ impl AppCore {
         let _guard = self.lock.lock();
         self.exiting.store(true, Ordering::Relaxed);
         if let Err(error) = self.remove_discovery_rule() {
-            let _ = append_log(
-                &self.paths.logs,
-                "ERROR",
-                &format!("退出时移除本机路由失败：{error}"),
-            );
+            self.log("ERROR", &format!("退出时移除本机路由失败：{error}"));
         }
         self.router.lock().take();
     }
@@ -1473,8 +1530,7 @@ impl AppCore {
             git::unregister_include(&self.paths.gitconfig)
         })?;
         self.router.lock().take();
-        let _ = append_log(
-            &self.paths.logs,
+        self.log(
             "INFO",
             "GitBoost include removed and managed rules restored to direct",
         );
@@ -1563,11 +1619,7 @@ impl AppCore {
                     duration_ms: trace.duration_ms,
                 },
             ) {
-                let _ = append_log(
-                    &self.paths.logs,
-                    "ERROR",
-                    &format!("usage audit write failed: {error}"),
-                );
+                self.log("ERROR", &format!("usage audit write failed: {error}"));
             }
         }
         Ok(failed_node_id)
@@ -1575,22 +1627,43 @@ impl AppCore {
 
     pub fn diagnostics(&self, repository_path: Option<&Path>) -> Result<DiagnosticReport, String> {
         let settings = self.settings()?;
-        let routes = self.routes()?;
-        let original_url = routes
-            .first()
-            .map(|route| route.repository_url.clone())
-            .unwrap_or_else(|| TEST_REPOSITORY.into());
-        let (effective, effective_error) =
-            match git::effective_urls(&self.paths.gitconfig, &original_url) {
-                Ok(urls) => (Some(urls), None),
-                Err(error) => (None, Some(error)),
-            };
         let (explicit, repository_error) = match repository_path {
             Some(path) => match git::explicit_push_url(path) {
                 Ok(value) => (value, None),
                 Err(error) => (None, Some(error)),
             },
             None => (None, None),
+        };
+        let mut effective_error = None;
+        let (original_url, fetch, push) = if let Some(path) = repository_path {
+            let urls = if repository_error.is_none() {
+                git::origin_urls(path)
+                    .map_err(|error| effective_error = Some(error))
+                    .ok()
+            } else {
+                None
+            };
+            match urls {
+                Some((original, fetch, push)) => (original, Some(fetch), Some(push)),
+                None => ("无法读取 origin".into(), None, None),
+            }
+        } else {
+            let sample = self
+                .routes()?
+                .first()
+                .map(|route| route.repository_url.clone())
+                .unwrap_or_else(|| TEST_REPOSITORY.into());
+            match git::effective_urls(&self.paths.gitconfig, &sample) {
+                Ok((fetch, push)) => (
+                    sample,
+                    Some(git::sanitize_url(&fetch)),
+                    Some(git::sanitize_url(&push)),
+                ),
+                Err(error) => {
+                    effective_error = Some(error);
+                    (sample, None, None)
+                }
+            }
         };
         let conflict_repository = repository_path.filter(|_| repository_error.is_none());
         let (conflicts, conflict_scan_error) =
@@ -1631,10 +1704,11 @@ impl AppCore {
             );
         }
         let generated = Utc::now();
-        let fetch = effective
-            .as_ref()
-            .map(|(fetch, _)| git::sanitize_url(fetch));
-        let push = effective.as_ref().map(|(_, push)| git::sanitize_url(push));
+        let source = if repository_path.is_some() {
+            "origin 保存值"
+        } else {
+            "示例 URL"
+        };
         let git_path = git::git_path().map(|path| git::redact_path(&path));
         let config_path = git::redact_path(&self.paths.gitconfig.display().to_string());
         let include_registered = git::include_registered(&self.paths.gitconfig);
@@ -1655,9 +1729,15 @@ impl AppCore {
             explicit.as_deref().unwrap_or("未检测到").into()
         };
         let report_text = format!(
-            "GitBoost 诊断报告\n生成时间: {generated}\nGit: {}\nGit 路径: {}\n配置: {}\ninclude: {}\n测试 URL: {}\nfetch: {}\npush: {}\n显式 pushurl: {}\n冲突:\n{}\n警告:\n{}",
-            git::git_version().unwrap_or_else(|| "未找到".into()), git_path.as_deref().unwrap_or("未找到"), config_path, include_registered, original_url,
-            fetch.as_deref().unwrap_or("无法解析"), push.as_deref().unwrap_or("无法解析"), explicit_text,
+            "GitBoost 诊断报告\n生成时间: {generated}\nGit: {}\nGit 路径: {}\n配置: {}\ninclude: {}\n{source}: {}\nfetch: {}\npush: {}\n显式 pushurl: {}\n冲突:\n{}\n警告:\n{}",
+            git::git_version().unwrap_or_else(|| "未找到".into()),
+            git_path.as_deref().unwrap_or("未找到"),
+            config_path,
+            include_registered,
+            original_url,
+            fetch.as_deref().unwrap_or("无法解析"),
+            push.as_deref().unwrap_or("无法解析"),
+            explicit_text,
             conflict_text,
             if warnings.is_empty() { "- 无".into() } else { warnings.iter().map(|line| format!("- {line}")).collect::<Vec<_>>().join("\n") },
         );
@@ -2076,7 +2156,8 @@ pub(crate) mod tests {
     }
 
     fn configure_automatic_nodes(core: &AppCore, nodes: &[NodeDefinition], current_node_id: &str) {
-        atomic_write_json(&core.paths.nodes, &nodes).unwrap();
+        let custom: Vec<_> = nodes.iter().filter(|node| !node.built_in).collect();
+        atomic_write_json(&core.paths.nodes, &custom).unwrap();
         let health: HashMap<String, HealthSummary> = nodes
             .iter()
             .enumerate()
@@ -4460,6 +4541,140 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn diagnostics_read_origin_with_local_rewrites_and_all_push_destinations() {
+        if rerun_with_isolated_git(
+            "core::tests::diagnostics_read_origin_with_local_rewrites_and_all_push_destinations",
+            "GITBOOST_DIAGNOSTICS_CHILD",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let core = AppCore::new(dir.path().join("profile")).unwrap();
+        core.add_route("octocat/Hello-World").unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        let missing = core.diagnostics(Some(dir.path())).unwrap();
+        assert!(missing.fetch_url.is_none() && missing.push_url.is_none());
+        assert!(
+            missing.report_text.contains("无法读取")
+                && !missing.report_text.contains("Hello-World")
+        );
+        let origin = "https://github.com/rust-lang/regex.git";
+        let push = "https://github.com/rust-lang/cargo.git";
+        git(&["remote", "add", "origin", origin]);
+        git(&[
+            "config",
+            "url.https://fastgit.cc/https://github.com/.insteadOf",
+            "https://github.com/",
+        ]);
+        git(&["config", "remote.origin.pushurl", push]);
+        git(&[
+            "config",
+            "--add",
+            "remote.origin.pushurl",
+            "https://github.com/rust-lang/rust.git",
+        ]);
+        let report = core.diagnostics(Some(dir.path())).unwrap();
+        assert_eq!(report.original_url, origin);
+        assert_eq!(
+            report.fetch_url.unwrap(),
+            git(&["remote", "get-url", "origin"])
+        );
+        let actual = git(&["remote", "get-url", "--push", "--all", "origin"]);
+        assert!(actual.contains("fastgit.cc") && actual.lines().count() == 2);
+        assert_eq!(report.push_url.unwrap(), actual);
+        assert_eq!(
+            report.explicit_push_url.unwrap(),
+            git(&["config", "--get-all", "remote.origin.pushurl"])
+        );
+        git(&[
+            "config",
+            "--add",
+            "remote.origin.pushurl",
+            "https://user:secret@github.com/org/repo?token=hidden",
+        ]);
+        let redacted = core.diagnostics(Some(dir.path())).unwrap().report_text;
+        assert!(!redacted.contains("secret") && !redacted.contains("hidden"));
+    }
+
+    #[test]
+    fn node_files_preserve_disabled_entries_and_recover_valid_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_owned();
+        let core = AppCore::new(root.clone()).unwrap();
+        core.update_settings(0, "error").unwrap();
+        core.clear_logs().unwrap();
+        let log = root.join("logs/gitboost.log");
+        let first = core
+            .import_nodes("https://ghfast.top\nhttps://ghfast.top\nhttp://invalid")
+            .unwrap();
+        assert_eq!(
+            (first.imported, first.duplicates, first.rejected.len()),
+            (1, 1, 1)
+        );
+        assert!(
+            !fs::read_to_string(&log)
+                .unwrap_or_default()
+                .contains("[INFO]")
+        );
+        let id = &core.custom_nodes().unwrap()[0].id;
+        core.set_node_enabled(id, false).unwrap();
+        let export = root.join("export.json");
+        core.export_nodes(&export).unwrap();
+        core.delete_node(id).unwrap();
+        core.import_node_file(&export).unwrap();
+        let mut nodes = core.custom_nodes().unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert!(!nodes[0].enabled);
+        nodes.push(custom_node("broken", "Broken", ""));
+        atomic_write_json(&core.paths.nodes, &nodes).unwrap();
+        let broken = fs::read(&core.paths.nodes).unwrap();
+        assert!(core.snapshot().is_err());
+        drop(core);
+        let core = AppCore::new(root.clone()).unwrap();
+        assert!(!core.settings().unwrap().acceleration_enabled);
+        let repaired = core.custom_nodes().unwrap();
+        assert_eq!(repaired.len(), 1);
+        assert!(!repaired[0].enabled);
+        assert!(
+            fs::read_dir(&core.paths.backups)
+                .unwrap()
+                .any(|f| fs::read(f.unwrap().path()).unwrap() == broken)
+        );
+        let errors = fs::read_to_string(&log).unwrap();
+        assert!(errors.contains("[ERROR]") && !errors.contains("[INFO]"));
+        core.update_settings(0, "info").unwrap();
+        core.import_nodes("https://ghfast.top").unwrap();
+        assert!(fs::read_to_string(log).unwrap().contains("[INFO]"));
+    }
+
+    #[test]
+    fn repeated_backups_preserve_each_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        let backups = dir.path().join("backups");
+        let versions: Vec<_> = (0..16u8)
+            .map(|i| {
+                fs::write(&path, [i]).unwrap();
+                backup_file(&path, &backups, "gitboost.gitconfig")
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect();
+        for (i, version) in versions.iter().enumerate() {
+            assert_eq!(fs::read(version).unwrap(), [i as u8]);
+        }
+    }
+
+    #[test]
     fn diagnostics_reports_an_invalid_repository_as_a_check_failure() {
         let directory = tempfile::tempdir().unwrap();
         let core = AppCore::new(directory.path().to_path_buf()).unwrap();
@@ -4638,6 +4853,30 @@ pub(crate) mod tests {
         assert!(core.snapshot().unwrap().environment.routing_active);
         core.add_route("openai/codex").unwrap();
         core.set_auto_discover_public_repos(false).unwrap();
+        let repo = "https://github.com/openai/codex.git";
+        let resolve = || {
+            let result = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(["ls-remote", "--get-url", repo])
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+            String::from_utf8(result.stdout).unwrap().trim().to_owned()
+        };
+        let routed = resolve();
+        assert_ne!(routed, repo);
+        let managed = fs::read_to_string(&core.paths.gitconfig).unwrap();
+        fs::write(
+            &core.paths.gitconfig,
+            managed.split_once("[url ").unwrap().0,
+        )
+        .unwrap();
+        let drift = core.snapshot().unwrap();
+        assert!(drift.environment.include_registered && !drift.environment.routing_active);
+        assert_eq!(resolve(), repo);
+        core.refresh_registered_configuration().unwrap();
+        assert!(core.snapshot().unwrap().environment.routing_active);
+        assert_eq!(resolve(), routed);
         core.shutdown();
         let mut legacy: serde_json::Value = load_json(&core.paths.settings).unwrap();
         for field in ["autoDiscoverPublicRepos", "discoveryConsent"] {

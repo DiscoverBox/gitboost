@@ -81,10 +81,10 @@ def escape():
         q.CGEventPost(q.kCGHIDEventTap, q.CGEventCreateKeyboardEvent(None, 53, down))
 
 
-def command_h():
+def command_key(key):
     # Send to the current keyboard recipient, never directly to the tested PID.
     cmd = q.kCGEventFlagMaskCommand
-    for code, down, flags in ((55, True, cmd), (4, True, cmd), (4, False, cmd), (55, False, 0)):
+    for code, down, flags in ((55, True, cmd), (key, True, cmd), (key, False, cmd), (55, False, 0)):
         event = q.CGEventCreateKeyboardEvent(None, code, down)
         q.CGEventSetFlags(event, flags)
         q.CGEventPost(q.kCGHIDEventTap, event)
@@ -128,7 +128,12 @@ def click(pid, x, y):
 
 
 def focus(pid):
-    app = application(pid)
+    # A newly relaunched process can own a Quartz window before AppKit
+    # registers its NSRunningApplication. Pump the native run loop until ready.
+    deadline = time.monotonic() + 15
+    while (app := application(pid)) is None:
+        if time.monotonic() >= deadline:
+            raise RuntimeError("AppKit did not register the application")
     app.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
     time.sleep(.4)
     click(pid, 380, 89)

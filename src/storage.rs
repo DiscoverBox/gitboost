@@ -93,7 +93,7 @@ pub fn backup_file(
     }
     ensure_dir(backups_dir)?;
     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
-    let destination = backups_dir.join(format!("{stamp}-{label}"));
+    let destination = backups_dir.join(format!("{stamp}-{}-{label}", uuid::Uuid::new_v4()));
     fs::copy(source, &destination)
         .map_err(|error| format!("无法备份 {}：{error}", source.display()))?;
     Ok(Some(destination))

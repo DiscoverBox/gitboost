@@ -129,6 +129,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let core = Arc::new(AppCore::new(root)?);
+    // AppKit's Quit menu and Cmd+Q can terminate the process without returning
+    // from the event loop. Remove the loopback rule synchronously on that path.
+    #[cfg(target_os = "macos")]
+    let _termination_observer = {
+        use objc2_foundation::{NSNotification, NSNotificationCenter};
+        let core = core.clone();
+        let cleanup = block2::RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
+            core.shutdown();
+        });
+        // SAFETY: the center copies the block, which owns its thread-safe core.
+        // A nil queue runs it synchronously on the posting thread.
+        unsafe {
+            NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                Some(objc2_app_kit::NSApplicationWillTerminateNotification),
+                None,
+                None,
+                &cleanup,
+            )
+        }
+    };
     iced::daemon(
         move || {
             let (sender, events) = iced::futures::channel::mpsc::unbounded();
@@ -259,17 +279,17 @@ impl Job {
                 return Ok(ResultData::Note("登录启动项已更新".into()));
             }
             Self::Load => core.snapshot()?,
-            Self::Consent | Self::Acceleration(true) => {
+            Self::Consent | Self::Acceleration(true) | Self::ReplaceTrace => {
                 if matches!(self, Self::Consent) {
                     core.acknowledge_consent()?;
                 }
-                if let Some(target) = core.trace2_target_conflict()? {
+                let replace = matches!(self, Self::ReplaceTrace);
+                if !replace && let Some(target) = core.trace2_target_conflict()? {
                     return Ok(ResultData::Conflict(target));
                 }
-                core.set_acceleration(true, false)?
+                core.enable_with_progress(replace, progress)?
             }
             Self::Acceleration(false) => core.set_acceleration(false, false)?,
-            Self::ReplaceTrace => core.set_acceleration(true, true)?,
             Self::Restore => core.restore_git_config()?,
             Self::Scope(scope) => core.set_route_scope(*scope, false)?,
             Self::ConfirmAllowlist => core.set_route_scope(RouteScope::Allowlist, true)?,
@@ -389,6 +409,7 @@ struct App {
     #[cfg(any(windows, target_os = "macos"))]
     login: Result<bool, String>,
     reload_pending: bool,
+    check_pending: bool,
     #[cfg(any(windows, target_os = "macos"))]
     picking: bool,
     window: Option<window::Id>,
@@ -421,6 +442,7 @@ impl App {
             login: services.autostart(),
             services,
             reload_pending: false,
+            check_pending: false,
             #[cfg(any(windows, target_os = "macos"))]
             picking: false,
             window: None,
@@ -524,19 +546,7 @@ impl App {
     }
 
     fn run(&mut self, job: Job) -> Task<Message> {
-        if matches!(job, Job::CheckPool)
-            && !self
-                .snapshot
-                .as_ref()
-                .is_some_and(|s| s.settings.health_check_minutes > 0)
-        {
-            return Task::none();
-        }
-        #[cfg(any(windows, target_os = "macos"))]
-        if self.picking && matches!(job, Job::CheckPool) {
-            return Task::none();
-        }
-        if self.busy.is_some() || (self.dialog.is_some() && matches!(job, Job::CheckPool)) {
+        if self.busy.is_some() {
             return Task::none();
         }
         if matches!(job, Job::Acceleration(true))
@@ -740,6 +750,32 @@ impl App {
     }
 
     fn update(&mut self, msg: Message) -> Task<Message> {
+        // Coalesce timer ticks while the window is busy. Retry after any event
+        // that releases the dialog, picker or running task, using current settings.
+        let task = if matches!(msg, Message::Run(Job::CheckPool)) {
+            self.check_pending = !matches!(self.busy, Some(Job::CheckPool | Job::TestAll));
+            Task::none()
+        } else {
+            self.handle_message(msg)
+        };
+        #[cfg(any(windows, target_os = "macos"))]
+        if self.picking {
+            return task;
+        }
+        if self.check_pending && self.busy.is_none() && self.dialog.is_none() {
+            self.check_pending = false;
+            if self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.settings.health_check_minutes > 0)
+            {
+                return Task::batch([task, self.run(Job::CheckPool)]);
+            }
+        }
+        task
+    }
+
+    fn handle_message(&mut self, msg: Message) -> Task<Message> {
         match msg {
             Message::Exit => return iced::exit(),
             Message::ProbeFailed(id) => {
@@ -787,6 +823,7 @@ impl App {
             }
             Message::Closed(id) if Some(id) == self.window => {
                 self.window = None;
+                self.dialog = None;
                 #[cfg(any(windows, target_os = "macos"))]
                 {
                     self.picking = false;
@@ -812,7 +849,7 @@ impl App {
             }
             #[cfg(any(windows, target_os = "macos"))]
             Message::Tray(event) => match event {
-                tray::Event::Show => return self.show(),
+                tray::Event::Show => return Task::batch([self.show(), self.run(Job::Load)]),
                 tray::Event::Quit => return self.quit(),
                 tray::Event::Test => return self.run(Job::TestAll),
                 tray::Event::Toggle => {
@@ -831,6 +868,8 @@ impl App {
                 );
                 return if page == Page::Usage {
                     Task::batch([scroll, self.run(Job::ReadLog)])
+                } else if page == Page::Overview {
+                    Task::batch([scroll, self.run(Job::Load)])
                 } else {
                     scroll
                 };

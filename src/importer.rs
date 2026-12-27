@@ -64,6 +64,7 @@ pub fn parse_import_text(text: &str) -> Result<Vec<NodeImportItem>, String> {
         .lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| NodeImportItem {
+            enabled: true,
             name: None,
             rewrite_base: line.trim().into(),
         })

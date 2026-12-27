@@ -237,6 +237,18 @@ def exercise(profile, result):
         compare.stop(proc)
 
 
+def verify(result):
+    assert result['prepared'] and result['routeSurvived'] and result['readAfterKill'], 'restart/read failed'
+    expected = [(repo, i + 1, mode) for repo in REPOS for i in range(3) for mode in order(i)]
+    rows = result['clones']
+    assert [(r['repo'], r['round'], r['mode']) for r in rows] == expected, 'incomplete clone matrix'
+    for row in rows:
+        assert row['success'] and row.get('sameContent') and row['original'] and row['pushDirect'], row
+        assert row['routed'] == (row['mode'] == 'iced'), row
+    ime = result['ime']
+    assert ime['status'] == 'passed' and ime.get('saved') == '中文', ime
+
+
 def run(target):
     if os.getenv('RUNNER_ENVIRONMENT') != 'github-hosted' or os.getenv('GITHUB_ACTIONS') != 'true':
         raise RuntimeError('Disposable desktop only')
@@ -253,11 +265,8 @@ def run(target):
             if not profile.is_dir():
                 raise RuntimeError('Failed to initialize disposable profile')
             exercise(profile, result)
-            assert result['prepared'] and result['routeSurvived']
-            assert not any(row.get('sameContent') is False for row in result['clones'])
             print('Chinese input:', json.dumps(result['ime']), flush=True)
-            if result['ime']['status'] != 'passed':
-                print('::warning::System IME did not complete the Chinese input trial. Check trial.json.')
+            verify(result)
         finally:
             OUT.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding='utf-8')
             if profile.exists():

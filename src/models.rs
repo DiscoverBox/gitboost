@@ -305,6 +305,8 @@ pub struct NodeImportFile {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeImportItem {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub name: Option<String>,
     pub rewrite_base: String,
 }
