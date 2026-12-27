@@ -764,4 +764,38 @@ mod tests {
         assert!(a.join("keep").is_file());
         assert_eq!(b.read_dir().unwrap().count(), 0);
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_managed_clone_preserves_repo_while_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let git = real_git().unwrap();
+        for args in [
+            &["init", "--bare", "-q", "source"][..],
+            &["clone", "--no-checkout", "-q", "source", "临时 目录"],
+        ] {
+            let mut cmd = internal(&git, root);
+            anonymous_git(&mut cmd, root);
+            assert_eq!(stream(cmd.args(args)).unwrap().0, 0);
+        }
+
+        let repo = root.join("临时 目录");
+        let target = root.join("project");
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&repo)
+            .unwrap();
+        assert!(clone_process::publish(&repo, &target).is_err());
+        assert!(!target.exists());
+        drop(lock);
+        clone_process::publish(&repo, &target).unwrap();
+        assert!(target.join(".git/HEAD").is_file());
+        assert!(!repo.exists());
+    }
 }
