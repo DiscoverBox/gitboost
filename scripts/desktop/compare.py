@@ -124,6 +124,37 @@ def login_check(proc, name, exe, result):
         stop(restarted)
 
 
+def mac_tray_focus(proc, report):
+    pid = proc.pid
+    passed = report['trayFocus'] = []
+
+    def wake(case):
+        ui.tray_click(pid)
+        wait_for(lambda: check(proc, True) and ui.foreground(pid), 'one tray click from ' + case)
+        print('Tray focus:', case, ui.diagnosis(pid), flush=True)
+        passed.append(case)
+
+    # Use the existing native NSTextField app as a second keyboard recipient.
+    other = psutil.Popen([sys.executable, ROOT / 'scripts/check-macos-ime.py', NATIVE / 'field.txt'])
+    try:
+        wait_for(lambda: ui.visible(other.pid), 'second Cocoa window', 15)
+        ui.focus(other.pid)
+        wait_for(lambda: ui.foreground(other.pid), 'covering app')
+        assert check(proc, True)
+        wake('covered')
+        ui.click(pid, 34, 14)  # Native yellow minimize button
+        wait_for(lambda: check(proc, False), 'minimize to Dock')
+        ui.focus(other.pid)
+        wait_for(lambda: ui.foreground(other.pid), 'other app after minimize')
+        assert check(proc, False) and not ui.application(pid).isHidden()
+        wake('minimized behind another app')
+        ui.command_h()
+        wait_for(lambda: check(proc, False) and ui.application(pid).isHidden(), 'GitBoost received Cmd+H')
+        wake('hidden')
+    finally:
+        stop(other)
+
+
 def check_desktop(report):
     name = 'GitBoost'
     exe = executable()
@@ -178,6 +209,8 @@ def check_desktop(report):
         ui.tray_click(pid)
         wait_for(lambda: check(proc, True), 'reopen after menu')
         time.sleep(2)
+        if not WIN:
+            mac_tray_focus(proc, report)
         login_check(proc, name, exe, report)
         assert report['menu'], 'tray context menu was not observed'
     finally:

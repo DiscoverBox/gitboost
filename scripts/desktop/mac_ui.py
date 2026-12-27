@@ -33,8 +33,12 @@ def windows(pid):
             if w['kCGWindowOwnerPID'] == pid and w.get('kCGWindowAlpha', 1) > 0]
 
 
+def main_window(layer, bounds):
+    return layer == 0 and bounds['Width'] > 800 and bounds['Height'] > 500
+
+
 def visible(pid):
-    return [b for layer, b in windows(pid) if layer == 0 and b['Width'] > 800 and b['Height'] > 500]
+    return [b for layer, b in windows(pid) if main_window(layer, b)]
 
 
 def tray(pid):
@@ -77,6 +81,35 @@ def escape():
         q.CGEventPost(q.kCGHIDEventTap, q.CGEventCreateKeyboardEvent(None, 53, down))
 
 
+def command_h():
+    # Send to the current keyboard recipient, never directly to the tested PID.
+    cmd = q.kCGEventFlagMaskCommand
+    for code, down, flags in ((55, True, cmd), (4, True, cmd), (4, False, cmd), (55, False, 0)):
+        event = q.CGEventCreateKeyboardEvent(None, code, down)
+        q.CGEventSetFlags(event, flags)
+        q.CGEventPost(q.kCGHIDEventTap, event)
+        time.sleep(.08)
+
+
+def application(pid):
+    # AppKit caches activation and hide notifications until the run loop runs.
+    Foundation.NSRunLoop.currentRunLoop().runUntilDate_(
+        Foundation.NSDate.dateWithTimeIntervalSinceNow_(.05))
+    return AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+
+
+def foreground(pid):
+    app = application(pid)
+    if not app or not app.isActive():
+        return False
+    # Quartz lists windows front to back. A restored window can be first here
+    # while the previous application still owns the keyboard.
+    for w in q.CGWindowListCopyWindowInfo(q.kCGWindowListOptionOnScreenOnly, q.kCGNullWindowID):
+        if w.get('kCGWindowAlpha', 1) > 0 and main_window(w['kCGWindowLayer'], w['kCGWindowBounds']):
+            return w['kCGWindowOwnerPID'] == pid
+    return False
+
+
 def click(pid, x, y):
     # NSRunningApplication.isActive can be stale without an AppKit run loop.
     # Check the actual frontmost window at the target point before posting.
@@ -95,7 +128,7 @@ def click(pid, x, y):
 
 
 def focus(pid):
-    app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+    app = application(pid)
     app.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
     time.sleep(.4)
     click(pid, 380, 89)
@@ -149,7 +182,7 @@ def cleanup(name, exe):
 
 def diagnosis(pid):
     return dict(windows=windows(pid), canPostEvents=bool(q.CGPreflightPostEventAccess()),
-                foreground=AppKit.NSWorkspace.sharedWorkspace().frontmostApplication().processIdentifier() == pid)
+                foreground=foreground(pid))
 
 
 def capture(pid, tag):
