@@ -30,6 +30,12 @@ git clone https://github.com/owner/repository.git
 
 线路失效时在 GitBoost 中重新检测或切换节点即可，仓库里的 `origin` 不变。
 
+### 智能重试
+
+智能重试默认关闭。开启加速后，在“设置”中确认终端接入并重开终端，保持桌面端运行。已接入的普通 `git clone` 和显式 `gitboost clone` 共用同一套规则。镜像持续 30 秒低于 50 KiB/s 或传输中断时，最多尝试 3 个不同的节点，最后可尝试一次 GitHub 直连。每次都从头下载。按 Ctrl+C 可取消，检出失败时保留仓库。
+
+请只加速公开仓库。全局模式和自动发现可能向第三方暴露路径。关闭自动发现后，智能克隆按完整清单匹配，其他 Git 操作仍按原生前缀规则处理。复杂参数、SSH、已有目标目录、fetch、pull、push 以及未接入的客户端不自动重试。卸载前请在设置中恢复 Git 配置。详见[终端接入、隐私和恢复](docs/USER_GUIDE.md#智能重试默认关闭)。
+
 “仅加速清单”沿用 Git `insteadOf` 的 URL 前缀匹配语义，不按仓库身份做精确匹配。例如，加入 `owner/repo` 后，`owner/repo-private` 也可能命中同一条路由。这是当前系统的既定路由特性，不作为待修复问题；如果同一 owner 下存在名称前缀相同且可能包含私有内容的仓库，请不要添加该前缀较短的仓库。
 
 ### Claude Code 的 Plugin 也需要访问 GitHub
@@ -70,7 +76,7 @@ flowchart LR
     Core --> Store["本地设置、健康状态<br/>脱敏使用日志"]
 ```
 
-GitBoost 通过独立的 `gitboost.gitconfig` 接入系统 Git。开启自动发现后，本机服务通过当前节点匿名探测仓库，通常缓存 5 分钟，连接异常只缓存 30 秒。Git 跟随重定向直接下载代码。探测遇到连接异常，或 GitBoost 确认镜像读取失败时，会通过固定的公开仓库复检线路。换线后需要手动重试失败的命令。设置、节点状态和脱敏后的使用日志都保存在本机。
+GitBoost 通过独立的 `gitboost.gitconfig` 接入系统 Git。开启自动发现后，本机服务通过当前节点匿名探测仓库，通常缓存 5 分钟，连接异常只缓存 30 秒。Git 跟随重定向直接下载代码。探测遇到连接异常，或 GitBoost 确认镜像读取失败时，会通过固定的公开仓库复检线路。未接入智能重试的命令在换线后需要手动重试。设置、节点状态和脱敏后的使用日志都保存在本机。
 
 ## MCP 自动添加公开仓库
 
@@ -138,6 +144,8 @@ cargo build --locked --release
 | --- | --- |
 | `cargo test --locked` | 业务核心、桌面交互、输入法、窗口布局和配置恢复 |
 | `cargo test --locked --bin GitBoost` | 只测桌面界面 |
+| `cargo build --locked --bin gitboost-cli` | 构建控制台程序，默认启动目标仍为桌面端 |
+| `GITBOOST_TEST_CLI="$PWD/target/debug/gitboost-cli" python3 scripts/desktop/test_smart_clone.py` | 在 macOS 或 Linux 用临时 HOME、测试证书和本机 Git Smart HTTP 验证低速及换线 |
 | `cargo test --locked --lib -- --ignored --nocapture --test-threads=1` | 使用真实系统节点和公开仓库的联网测试 |
 | `node --test scripts/*.test.mjs` | 版本、发布和镜像脚本测试，使用 Node.js 22 以上版本 |
 

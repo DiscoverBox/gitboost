@@ -4,7 +4,7 @@ use crate::models::{
 use chrono::Utc;
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     time::{Duration, Instant},
 };
@@ -37,29 +37,114 @@ pub fn git_version() -> Option<String> {
 }
 
 pub fn git_path() -> Option<String> {
-    let mut command = Command::new(git_locator());
-    command.arg("git");
-    hide_console(&mut command);
-    command.output().ok().and_then(|output| {
-        output.status.success().then(|| {
-            String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_owned()
-        })
-    })
+    real_git().ok()?.into_os_string().into_string().ok()
 }
 
-#[cfg(target_os = "windows")]
-fn git_locator() -> &'static str {
-    "where.exe"
+#[cfg(unix)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    matches!((a.metadata(), b.metadata()), (Ok(x), Ok(y)) if x.dev() == y.dev() && x.ino() == y.ino())
 }
 
-#[cfg(not(target_os = "windows"))]
-fn git_locator() -> &'static str {
-    "which"
+#[cfg(windows)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    fn id(path: &Path) -> Option<(u32, u32, u32)> {
+        let file = fs::File::open(path).ok()?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // The handle stays open for the entire call.
+        (unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0).then_some((
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        ))
+    }
+    id(a).is_some_and(|file| Some(file) == id(b))
+}
+
+pub fn real_git() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // A renamed copy mistakenly selected as Git must not bounce between PATH entries.
+    if std::env::var_os("GITBOOST_ACTIVE").is_some_and(|path| same_file(Path::new(&path), &exe)) {
+        return Err("命令路径指回 GitBoost，请检查 PATH 中的系统 Git。".into());
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(if cfg!(windows) { "git.exe" } else { "git" });
+        let Ok(path) = candidate.canonicalize() else {
+            continue;
+        };
+        if !path.is_file() || same_file(&path, &exe) {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if !path
+                .metadata()
+                .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+                || path.ends_with("gitboost-cli")
+                || path.ends_with("Contents/MacOS/GitBoost")
+            {
+                continue;
+            }
+        }
+        #[cfg(windows)]
+        {
+            let lower = path.to_string_lossy().to_ascii_lowercase();
+            if lower.ends_with(r"\wrapper\git.exe")
+                || lower.ends_with(r"\gitboost.exe")
+                || lower.ends_with(r"\gitboost-cli.exe")
+            {
+                continue;
+            }
+        }
+        return Ok(path);
+    }
+    Err("找不到真实 Git，请先安装 Git 并检查 PATH。".into())
+}
+
+// Keep curl's credential sources and Git's URL-scoped settings out of anonymous reads.
+pub fn anonymous_git(command: &mut Command, home: &Path) {
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        if name.starts_with("GIT_")
+            || matches!(
+                name.as_str(),
+                "SSH_ASKPASS"
+                    | "SSH_ASKPASS_REQUIRE"
+                    | "NETRC"
+                    | "CURL_HOME"
+                    | "HOMEDRIVE"
+                    | "HOMEPATH"
+                    | "LC_ALL"
+                    | "LANGUAGE"
+            )
+        {
+            command.env_remove(key);
+        }
+    }
+    if let Some(locale) = std::env::var_os("LC_ALL").filter(|value| !value.is_empty()) {
+        command.env("LC_CTYPE", locale);
+    }
+    command
+        .env("LC_MESSAGES", "C")
+        .env("LANGUAGE", "C")
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", home)
+        .env("GIT_CONFIG_GLOBAL", home.join("global.gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_COUNT", "2")
+        .env("GIT_CONFIG_KEY_0", "credential.helper")
+        .env("GIT_CONFIG_VALUE_0", "")
+        .env("GIT_CONFIG_KEY_1", "http.followRedirects")
+        .env("GIT_CONFIG_VALUE_1", "false")
+        .env("GIT_TRACE2_EVENT", "0")
+        .env("GIT_TERMINAL_PROMPT", "0");
 }
 
 #[cfg(target_os = "windows")]
@@ -1016,7 +1101,9 @@ fn run_git_with_environment<const N: usize>(
             Some(directory)
         }
     };
-    let mut command = Command::new("git");
+    let path = real_git()?;
+    let mut command = Command::new(&path);
+    command.env("GITBOOST_ACTIVE", &path);
     command
         .args(args)
         // GitBoost's own probes and configuration checks are operational noise, not user traffic.
@@ -1026,42 +1113,12 @@ fn run_git_with_environment<const N: usize>(
         .stderr(Stdio::piped());
 
     if let Some(directory) = isolation.as_ref() {
-        for (key, _) in std::env::vars_os() {
-            if key
-                .to_string_lossy()
-                .to_ascii_uppercase()
-                .starts_with("GIT_")
-            {
-                command.env_remove(key);
-            }
-        }
-        command
-            .env("LC_ALL", "C")
-            .env_remove("SSH_ASKPASS")
-            .env_remove("SSH_ASKPASS_REQUIRE")
-            .env_remove("NETRC")
-            .env_remove("CURL_HOME")
-            .env("HOME", directory.path())
-            .env("USERPROFILE", directory.path())
-            .env("XDG_CONFIG_HOME", directory.path())
-            .env(
-                "GIT_CONFIG_GLOBAL",
-                directory.path().join("global.gitconfig"),
-            )
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", "credential.helper")
-            .env("GIT_CONFIG_VALUE_0", "")
-            .env("GIT_TRACE2_EVENT", "0")
-            .env("GIT_TERMINAL_PROMPT", "0");
+        anonymous_git(&mut command, directory.path());
     }
     if let Some(directory) = current_dir {
         command.current_dir(directory);
     } else if let Some(directory) = isolation.as_ref() {
         command.current_dir(directory.path());
-    }
-    if matches!(environment, GitEnvironment::AnonymousProbe) {
-        command.env_remove("HOMEDRIVE").env_remove("HOMEPATH");
     }
     hide_console(&mut command);
     let mut child = command

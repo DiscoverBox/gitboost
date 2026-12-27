@@ -703,7 +703,11 @@ impl App {
         }
         page = page.push(section(
             "线路控制",
-            "切换只影响下一次 Git 操作，已开始的 clone 需要手动重试。",
+            if s.settings.smart_retry && s.settings.acceleration_enabled {
+                "已接入终端的普通 GitHub HTTPS 克隆可自动换线。其他命令仍需手动重试。"
+            } else {
+                "换线后需手动重试。可在设置中为普通克隆开启智能重试。"
+            },
             self.test_button("重新测速"),
         ));
         if let Some((n, total)) = self.progress {
@@ -1067,7 +1071,14 @@ impl App {
                         .with_timezone(&chrono::Local)
                         .format("%m/%d %H:%M:%S")
                         .to_string(),
-                    format!("git {}  {}", e.command, e.repository),
+                    format!(
+                        "git {}  {}{}",
+                        e.command,
+                        e.repository,
+                        e.attempts
+                            .map(|n| format!(" · {n} 次尝试"))
+                            .unwrap_or_default()
+                    ),
                     e.node_name
                         .clone()
                         .unwrap_or_else(|| e.connection_host.clone()),
@@ -1238,6 +1249,14 @@ impl App {
                 &endpoint,
                 switch(s.settings.mcp_enabled, Job::Mcp).into()
             ),
+            setting("智能重试", "克隆持续低速或断开时，最多尝试 3 个加速节点，最后尝试 GitHub 直连。换线会从头下载。",
+                switch(s.settings.smart_retry,Job::Retry).into()),
+            setting("终端接入", if !self.services.system_git {"隔离实例不修改终端，仅接受隔离入口。"}
+                else if s.settings.smart_retry {&self.access} else {"未接入。关闭后请重开终端或运行 hash -r。"},
+                if self.services.system_git && s.settings.smart_retry {
+                    row![btn("检测",self.idle(Job::Detect),false),
+                    btn("复制 IDE 路径",self.wrapper.clone().map(Message::Copy),false)].spacing(6).into()
+                } else {space().into()}),
             setting(
                 "日志级别",
                 "日志会移除凭据、查询参数和命令环境。",
@@ -1359,6 +1378,15 @@ impl App {
 
     fn modal<'a>(&'a self, dialog: &'a Dialog, s: &AppSnapshot) -> View<'a> {
         let (title, body, action): (&str, View, View) = match dialog {
+            Dialog::Retry(entries) => (
+                "开启智能重试？",
+                column![
+                    hint("将添加用户级命令入口并更新以下终端配置。请重开终端，已有同名函数或改动会阻止接入。"),
+                    scrollable(label(entries.preview(),12)).height(145),
+                    hint("仅适用于公开仓库。全局加速和自动发现可能向第三方暴露仓库路径。")
+                ].spacing(10).into(),
+                btn("确认并开启",self.idle(Job::Retry(true)),true)
+            ),
             Dialog::Notices => (
                 "第三方许可",
                 scrollable(

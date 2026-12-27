@@ -41,7 +41,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          cargo build --locked --bin GitBoost
+          cargo build --locked --bins
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./scripts/test-windows-relaunch.ps1 -Executable ./target/debug/GitBoost.exe
       - name: Live integration tests

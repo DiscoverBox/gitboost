@@ -1,4 +1,5 @@
 use crate::{
+    control::{Attempt, Outcome, Plan},
     downloads, git, http,
     importer::{
         default_node_name, normalize_repository_url, normalize_rewrite_base, parse_import_text,
@@ -52,6 +53,7 @@ pub struct AppCore {
     paths: AppPaths,
     instance: fs::File,
     lock: Mutex<()>,
+    rechecking: Mutex<HashSet<String>>,
     full_node_test_lock: Mutex<()>,
     full_node_test_result: Mutex<Option<Result<Vec<NodeEntry>, String>>>,
     usage_listening: AtomicBool,
@@ -176,6 +178,7 @@ impl AppCore {
             paths,
             instance,
             lock: Mutex::new(()),
+            rechecking: Default::default(),
             full_node_test_lock: Mutex::new(()),
             full_node_test_result: Mutex::new(None),
             usage_listening: AtomicBool::new(false),
@@ -521,6 +524,147 @@ impl AppCore {
         })
     }
 
+    pub(crate) async fn plan_clone(&self, repository: &str) -> Result<Plan, String> {
+        if normalize_repository_url(repository)? != repository {
+            return Err("仓库地址未规范化".into());
+        }
+        let (mut pairs, settings, listed, discovery) = {
+            let _guard = self.lock.lock();
+            let settings = self.settings()?;
+            if !self.retry_enabled(&settings) {
+                return Ok(Plan::Passthrough);
+            }
+            let listed = self
+                .routes()?
+                .iter()
+                .any(|r| r.repository_url.eq_ignore_ascii_case(repository));
+            let discovery = self
+                .router
+                .lock()
+                .as_ref()
+                .filter(|r| Some(&r.node().id) == settings.current_node_id.as_ref())
+                .map(|r| r.state.clone());
+            (self.node_pairs()?, settings, listed, discovery)
+        };
+        let task = Uuid::new_v4().to_string();
+        let discovered = settings.route_scope == RouteScope::Allowlist && !listed;
+        let now = Utc::now();
+        pairs.retain(|(n, h)| n.enabled && h.in_auto_pool && is_usable_health(h));
+        pairs.sort_by_key(|(node, h)| {
+            let cooling = h.slow_until.is_some_and(|until| until > now);
+            (
+                cooling,
+                cooling || Some(&node.id) != settings.current_node_id.as_ref(),
+                git::health_score(h),
+            )
+        });
+        let mut ids = HashSet::new();
+        let mut bases = HashSet::new();
+        let nodes: Vec<_> = pairs
+            .into_iter()
+            .filter_map(|(mut node, _)| {
+                node.rewrite_base = normalize_rewrite_base(&node.rewrite_base).ok()?;
+                (ids.insert(node.id.clone()) && bases.insert(node.rewrite_base.clone()))
+                    .then_some(node)
+            })
+            .take(crate::control::MAX_MIRRORS)
+            .collect();
+        if nodes.is_empty() {
+            return Ok(Plan::Direct { task });
+        }
+        if discovered {
+            let Some(cache) = discovery.filter(|_| settings.discovery_active()) else {
+                return Ok(Plan::Direct { task });
+            };
+            let public = cache.readable(repository.to_owned(), false).await;
+            let current = self.settings()?;
+            if !self.retry_enabled(&current) {
+                return Ok(Plan::Passthrough);
+            }
+            if !public || !current.discovery_active() {
+                return Ok(Plan::Direct { task });
+            }
+        }
+        Ok(Plan::Accelerated {
+            task,
+            nodes,
+            discovered,
+            allow_direct: true,
+        })
+    }
+
+    fn retry_enabled(&self, settings: &Settings) -> bool {
+        settings.smart_retry
+            && settings.acceleration_enabled
+            && settings.has_consent()
+            && !self.exiting.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_attempt(
+        &self,
+        repository: &str,
+        node: Option<&NodeDefinition>,
+        discovered: bool,
+        result: &Attempt,
+        duration_ms: u64,
+    ) -> Result<bool, String> {
+        let _guard = self.lock.lock();
+        let settings = self.settings()?;
+        let listed = self
+            .routes()?
+            .iter()
+            .any(|r| r.repository_url.eq_ignore_ascii_case(repository));
+        if let Some(node) = node {
+            if result.outcome == Outcome::Slow {
+                let mut health = self.health()?;
+                if let Some(h) = health.get_mut(&node.id) {
+                    h.slow_until = Some(Utc::now() + chrono::Duration::minutes(15));
+                    atomic_write_json(&self.paths.health, &health)?;
+                }
+            }
+            if discovered
+                && result.outcome == Outcome::Denied
+                && let Some(router) = self.router.lock().as_ref()
+            {
+                router.state.invalidate(repository);
+            }
+        }
+        let proceed = !result.finished
+            && self.retry_enabled(&settings)
+            && (settings.route_scope == RouteScope::Global
+                || listed
+                || (discovered && settings.discovery_active()));
+        if !proceed && settings.usage_logging_enabled {
+            let event = UsageEvent {
+                id: result.task.clone(),
+                attempts: Some(result.number),
+                occurred_at: Utc::now(),
+                command: "clone".into(),
+                repository: if listed && !discovered {
+                    repository.into()
+                } else {
+                    "未列入清单的仓库".into()
+                },
+                route: if node.is_some() {
+                    UsageRoute::Accelerated
+                } else {
+                    UsageRoute::Direct
+                },
+                node_name: node.map(|n| n.name.clone()),
+                connection_host: node
+                    .map(|n| default_node_name(&n.rewrite_base))
+                    .unwrap_or_else(|| "github.com".into()),
+                succeeded: result.exit_code == 0,
+                exit_code: result.exit_code,
+                duration_ms,
+            };
+            if let Err(error) = append_usage_event(&self.paths.logs, &event) {
+                self.log("ERROR", &format!("usage audit write failed: {error}"));
+            }
+        }
+        Ok(proceed)
+    }
+
     pub fn prepare_download_batch(
         &self,
         original_url: &str,
@@ -723,19 +867,48 @@ impl AppCore {
     }
 
     pub fn recheck_failed_node(&self, node_id: &str) -> Result<FailoverOutcome, String> {
-        self.recheck_failed_node_with(node_id, git::test_node)
+        self.recheck(node_id, false)
     }
 
+    pub(crate) fn recheck(&self, node_id: &str, smart: bool) -> Result<FailoverOutcome, String> {
+        if !self.rechecking.lock().insert(node_id.into()) {
+            return Ok(FailoverOutcome::Skipped);
+        }
+        let result = self.recheck_with(node_id, smart, git::test_node);
+        self.rechecking.lock().remove(node_id);
+        result
+    }
+
+    #[cfg(test)]
     fn recheck_failed_node_with<F>(&self, node_id: &str, test: F) -> Result<FailoverOutcome, String>
     where
         F: Fn(&NodeDefinition, &HealthSummary) -> HealthSummary,
     {
-        let Some(_run) = self.full_node_test_lock.try_lock() else {
+        self.recheck_with(node_id, false, test)
+    }
+
+    fn recheck_with<F>(
+        &self,
+        node_id: &str,
+        smart: bool,
+        test: F,
+    ) -> Result<FailoverOutcome, String>
+    where
+        F: Fn(&NodeDefinition, &HealthSummary) -> HealthSummary,
+    {
+        let _run = if smart {
+            self.full_node_test_lock.lock()
+        } else if let Some(run) = self.full_node_test_lock.try_lock() {
+            run
+        } else {
             return Ok(FailoverOutcome::Skipped);
         };
 
         let before = self.settings()?;
-        if !before.acceleration_enabled || before.current_node_id.as_deref() != Some(node_id) {
+        if !before.acceleration_enabled
+            || (!smart && before.current_node_id.as_deref() != Some(node_id))
+            || !self.nodes()?.iter().any(|n| n.id == node_id && n.enabled)
+        {
             return Ok(FailoverOutcome::Skipped);
         }
         *self.full_node_test_result.lock() = None;
@@ -746,12 +919,32 @@ impl AppCore {
             .map(|node| node.name)
             .ok_or_else(|| "失败线路已不存在".to_string())?;
 
-        let (node, tested) = self.test_node_health(node_id, test)?;
+        let (node, mut tested) = self.test_node_health(node_id, test)?;
         let after = {
             let _guard = self.lock.lock();
             let current = self.settings()?;
-            if !current.acceleration_enabled || current.current_node_id.as_deref() != Some(node_id)
+            if !current.acceleration_enabled
+                || !self
+                    .nodes()?
+                    .iter()
+                    .any(|n| n.id == node_id && n.enabled && n.rewrite_base == node.rewrite_base)
             {
+                return Ok(FailoverOutcome::Skipped);
+            }
+            if smart
+                && (current.current_node_id.as_deref() != Some(node_id)
+                    || is_usable_health(&tested))
+            {
+                let mut health = self.health()?;
+                if let Some(previous) = health.get(node_id) {
+                    tested.slow_until = tested.slow_until.max(previous.slow_until);
+                    tested.in_auto_pool = previous.in_auto_pool && is_usable_health(&tested);
+                    health.insert(node.id, tested);
+                    atomic_write_json(&self.paths.health, &health)?;
+                }
+                return Ok(FailoverOutcome::Unconfirmed);
+            }
+            if current.current_node_id.as_deref() != Some(node_id) {
                 return Ok(FailoverOutcome::Skipped);
             }
             if is_usable_health(&tested) {
@@ -895,7 +1088,10 @@ impl AppCore {
         let tested_ids: HashSet<String> =
             tested.iter().map(|(node_id, _)| node_id.clone()).collect();
         let mut next_health = self.health()?;
-        for (node_id, summary) in tested {
+        for (node_id, mut summary) in tested {
+            if let Some(existing) = next_health.get(&node_id) {
+                summary.slow_until = summary.slow_until.max(existing.slow_until);
+            }
             let is_newer = next_health
                 .get(&node_id)
                 .is_none_or(|existing| existing.checked_at <= summary.checked_at);
@@ -1518,9 +1714,18 @@ impl AppCore {
         self.router.lock().take();
     }
 
+    pub fn set_smart_retry(&self, enabled: bool) -> Result<AppSnapshot, String> {
+        let _guard = self.lock.lock();
+        let mut settings = self.settings()?;
+        settings.smart_retry = enabled;
+        atomic_write_json(&self.paths.settings, &settings)?;
+        self.snapshot()
+    }
+
     pub fn restore_git_config(&self) -> Result<AppSnapshot, String> {
         let _guard = self.lock.lock();
         let mut settings = self.settings()?;
+        settings.smart_retry = false;
         settings.acceleration_enabled = false;
         settings.current_node_id = None;
         let content =
@@ -1610,6 +1815,7 @@ impl AppCore {
             if let Err(error) = append_usage_event(
                 &self.paths.logs,
                 &UsageEvent {
+                    attempts: None,
                     id: Uuid::new_v4().to_string(),
                     occurred_at: trace.occurred_at,
                     command: trace.command,
@@ -2200,6 +2406,188 @@ pub(crate) mod tests {
             enabled: true,
             built_in: false,
         }
+    }
+
+    #[tokio::test]
+    async fn smart_plans_are_exact_authorized_sorted_and_short_lived() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = AppCore::new(dir.path().into()).unwrap();
+        let repo = "https://github.com/org/foo.git";
+        let nodes: Vec<_> = ["one", "two", "three", "four"]
+            .into_iter()
+            .map(|id| custom_node(id, id, &format!("https://{id}.example/https://github.com/")))
+            .collect();
+        configure_automatic_nodes(&core, &nodes, "four");
+        assert!(matches!(
+            core.plan_clone(repo).await.unwrap(),
+            Plan::Passthrough
+        ));
+        let mut settings = core.settings().unwrap();
+        settings.smart_retry = true;
+        settings.route_scope = RouteScope::Allowlist;
+        settings.auto_discover_public_repos = false;
+        atomic_write_json(&core.paths.settings, &settings).unwrap();
+        atomic_write_json(
+            &core.paths.routes,
+            &vec![RouteEntry {
+                id: "listed".into(),
+                repository_url: repo.into(),
+                created_at: Utc::now(),
+            }],
+        )
+        .unwrap();
+        for other in [
+            "https://github.com/org/foo-cli.git",
+            "https://github.com/org/foobar.git",
+        ] {
+            assert!(matches!(
+                core.plan_clone(other).await.unwrap(),
+                Plan::Direct { .. }
+            ));
+        }
+        assert!(core
+            .plan_clone("https://user@github.com/org/foo.git")
+            .await
+            .is_err());
+        let ids = |plan| match plan {
+            Plan::Accelerated {
+                nodes,
+                allow_direct: true,
+                ..
+            } => nodes.into_iter().map(|n| n.id).collect::<Vec<_>>(),
+            _ => panic!("expected acceleration"),
+        };
+        let first = core.plan_clone(repo).await.unwrap();
+        let attempt = Attempt {
+            task: "private".into(),
+            number: 1,
+            node_id: Some("four".into()),
+            outcome: Outcome::Slow,
+            exit_code: 128,
+            duration_ms: 30001,
+            finished: false,
+        };
+        assert!(core
+            .record_attempt(repo, Some(&nodes[3]), false, &attempt, 30001)
+            .unwrap());
+        assert!(core.usage_log().unwrap().events.is_empty());
+        assert_eq!(ids(first), ["four", "one", "two"]);
+        assert_eq!(
+            ids(core.plan_clone(repo).await.unwrap()),
+            ["one", "two", "three"]
+        );
+        let until = core.health().unwrap()["four"].slow_until.unwrap();
+        assert!((until - Utc::now()).num_seconds() >= 898);
+        core.recheck_with("four", true, |_, h| HealthSummary {
+            slow_until: None,
+            ..h.clone()
+        })
+        .unwrap();
+        assert_eq!(core.health().unwrap()["four"].slow_until, Some(until));
+        let mut health = core.health().unwrap();
+        for h in health.values_mut() {
+            h.slow_until = Some(until)
+        }
+        atomic_write_json(&core.paths.health, &health).unwrap();
+        assert_eq!(
+            ids(core.plan_clone(repo).await.unwrap()),
+            ["one", "two", "three"]
+        );
+        core.recheck_with("two", true, |_, h| HealthSummary {
+            status: NodeStatus::Unavailable,
+            ..h.clone()
+        })
+        .unwrap();
+        assert_eq!(
+            core.settings().unwrap().current_node_id.as_deref(),
+            Some("four")
+        );
+        assert_eq!(
+            core.health().unwrap()["two"].status,
+            NodeStatus::Unavailable
+        );
+        settings.route_scope = RouteScope::Global;
+        atomic_write_json(&core.paths.settings, &settings).unwrap();
+        assert!(matches!(
+            core.plan_clone(TEST_REPOSITORY).await.unwrap(),
+            Plan::Accelerated { .. }
+        ));
+        settings.consent_acknowledged_at = None;
+        atomic_write_json(&core.paths.settings, &settings).unwrap();
+        assert!(matches!(
+            core.plan_clone(repo).await.unwrap(),
+            Plan::Passthrough
+        ));
+        assert!(!core
+            .record_attempt(repo, Some(&nodes[3]), false, &attempt, 30001)
+            .unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn control_socket_groups_attempts_and_keeps_unlisted_names_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = std::sync::Arc::new(AppCore::new(dir.path().into()).unwrap());
+        let nodes = [
+            custom_node("a", "A", "https://a.example/https://github.com/"),
+            custom_node("b", "B", "https://b.example/https://github.com/"),
+        ];
+        configure_automatic_nodes(&core, &nodes, "a");
+        let mut settings = core.settings().unwrap();
+        settings.smart_retry = true;
+        settings.usage_logging_enabled = true;
+        atomic_write_json(&core.paths.settings, &settings).unwrap();
+        crate::control::start(crate::desktop::tests::TestDesktop(
+            core.clone(),
+            Default::default(),
+        ))
+        .unwrap();
+        let (socket, plan) =
+            crate::control::request_plan(dir.path(), TEST_REPOSITORY.into()).unwrap();
+        let Plan::Accelerated { task, .. } = plan else {
+            panic!()
+        };
+        // A later plan can follow a new selection without changing this task.
+        settings.current_node_id = Some("b".into());
+        atomic_write_json(&core.paths.settings, &settings).unwrap();
+        let (other, other_plan) =
+            crate::control::request_plan(dir.path(), TEST_REPOSITORY.into()).unwrap();
+        let Plan::Accelerated {
+            task: other_task,
+            nodes,
+            ..
+        } = other_plan
+        else {
+            panic!()
+        };
+        assert_ne!(task, other_task);
+        assert_eq!(nodes[0].id, "b");
+        let report = |n, id: &str, outcome| Attempt {
+            task: task.clone(),
+            number: n,
+            node_id: Some(id.into()),
+            outcome,
+            exit_code: if n == 1 { 128 } else { 0 },
+            duration_ms: 10,
+            finished: n == 2,
+        };
+        assert!(crate::control::report(&socket, report(1, "a", Outcome::Limited)).unwrap());
+        assert!(!crate::control::report(&socket, report(2, "b", Outcome::Success)).unwrap());
+        assert!(crate::control::report(&socket, report(2, "b", Outcome::Success)).is_err());
+        let log = core.usage_log().unwrap();
+        assert_eq!(log.events.len(), 1);
+        assert_eq!(log.events[0].attempts, Some(2));
+        assert_eq!(log.events[0].duration_ms, 20);
+        assert!(!log.events[0].repository.contains("octocat"));
+        settings.smart_retry = false;
+        atomic_write_json(&core.paths.settings, &settings).unwrap();
+        assert!(!crate::control::report(
+            &other,
+            Attempt {
+                task: other_task,
+                ..report(1, "b", Outcome::Limited)
+            }
+        )
+        .unwrap());
     }
 
     #[test]
@@ -4385,6 +4773,7 @@ pub(crate) mod tests {
                 consecutive_failures: 0,
                 checked_at: Some(Utc::now()),
                 failure_reason: None,
+                slow_until: None,
                 recent_latencies_ms: vec![1_000],
             })
             .unwrap();

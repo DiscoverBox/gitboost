@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import plistlib
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,9 @@ OUTPUT = ROOT / 'packages'
 WIN = sys.platform == 'win32'
 APP = 'GitBoost.app'
 BINARY = 'GitBoost'
+CLI = 'gitboost-cli'
+MAC_BINARIES = ('Contents/MacOS/GitBoost', 'Contents/Helpers/gitboost-cli')
+WIN_BINARIES = ('GitBoost.exe', 'bin/gitboost.exe', 'wrapper/git.exe')
 if WIN:
     SHORTCUT = Path(os.environ['APPDATA']) / 'Microsoft/Windows/Start Menu/Programs/GitBoost.lnk'
 
@@ -60,9 +64,19 @@ def build_pkg(source, info, pkg):
     assert metadata.get('version') == version
     payload = extracted / component.name / 'Payload'
     assert list(payload.iterdir()) == [payload / APP]
-    binary = Path(APP) / 'Contents/MacOS' / BINARY
-    assert filecmp.cmp(payload / binary, source / binary, shallow=False)
-    run('codesign', '--verify', '--deep', '--strict', payload / APP)
+    compare_mac_apps(source / APP, payload / APP)
+
+
+def compare_mac_apps(source, other):
+    for filename in MAC_BINARIES:
+        assert filecmp.cmp(source / filename, other / filename, shallow=False), filename
+    run('codesign', '--verify', '--deep', '--strict', other)
+
+
+def compare_windows_install(target):
+    for filename in WIN_BINARIES:
+        native = 'GitBoost.exe' if filename == WIN_BINARIES[0] else 'gitboost-cli.exe'
+        assert filecmp.cmp(target / filename, ROOT / 'native' / native, shallow=False), filename
 
 
 def build_mac(version):
@@ -77,6 +91,10 @@ def build_mac(version):
         resources = contents / 'Resources'
         resources.mkdir(parents=True)
         (contents / 'MacOS').mkdir()
+        (contents / 'Helpers').mkdir()
+        helper = contents / 'Helpers' / CLI
+        shutil.copy2(ROOT / 'native' / CLI, helper)
+        run('codesign', '--force', '--sign', '-', helper)
         shutil.copy2(ROOT / 'native' / BINARY, contents / 'MacOS' / BINARY)
         shutil.copy2(ROOT / 'icons/icon.icns', resources / 'icon.icns')
         for name in ('LICENSE', 'NOTICE'):
@@ -90,12 +108,23 @@ def build_mac(version):
         run('codesign', '--force', '--sign', '-', bundle)
         run('codesign', '--verify', '--deep', '--strict', bundle)
         run('tar', '-czf', archive, '-C', source, APP)
+        extracted = Path(folder) / 'tar'
+        extracted.mkdir()
+        run('tar', '-xzf', archive, '-C', extracted)
+        compare_mac_apps(bundle, extracted / APP)
         build_pkg(source, info, pkg)
         shutil.copy2(ROOT / 'scripts/open-gitboost.command', source / '无法打开时请双击.command')
         (source / 'Applications').symlink_to('/Applications')
         run('hdiutil', 'create', '-ov', '-fs', 'HFS+', '-volname', 'GitBoost',
             '-srcfolder', source, '-format', 'UDZO', dmg)
         run('hdiutil', 'verify', dmg)
+        mount = Path(folder) / 'mount'
+        mount.mkdir()
+        run('hdiutil', 'attach', '-readonly', '-nobrowse', '-mountpoint', mount, dmg)
+        try:
+            compare_mac_apps(bundle, mount / APP)
+        finally:
+            run('hdiutil', 'detach', mount)
     return dmg
 
 
@@ -110,8 +139,7 @@ def install_mac(dmg):
         run('hdiutil', 'attach', '-readonly', '-nobrowse', '-mountpoint', mount, dmg)
         try:
             run('ditto', mount / APP, app)
-            assert filecmp.cmp(app / 'Contents/MacOS' / BINARY, mount / APP / 'Contents/MacOS' / BINARY,
-                               shallow=False)
+            compare_mac_apps(mount / APP, app)
         finally:
             run('hdiutil', 'detach', mount)
         run('codesign', '--verify', '--deep', '--strict', app)
@@ -131,8 +159,8 @@ def build_windows(version):
         run(shutil.which('light') or wix / 'light.exe', '-spdb', '-out', msi, obj)
         extracted = Path(tmp) / 'extracted'
         run('msiexec', '/a', msi, '/qn', f'TARGETDIR={extracted}')
-        payload, = extracted.rglob('GitBoost.exe')
-        assert filecmp.cmp(payload, ROOT / 'native/GitBoost.exe', shallow=False)
+        wrapper, = extracted.rglob('wrapper/git.exe')
+        compare_windows_install(wrapper.parents[1])
     return OUTPUT / f'GitBoost_{version}_x64-setup.exe'
 
 
@@ -142,23 +170,67 @@ def build():
     os.chdir(ROOT)
     target = 'x86_64-pc-windows-msvc' if WIN else 'aarch64-apple-darwin'
     os.environ.setdefault('MACOSX_DEPLOYMENT_TARGET', '12.0')
-    run('cargo', 'build', '--locked', '--release', '--target', target, '--bin', BINARY)
-    filename = BINARY + ('.exe' if WIN else '')
+    run('cargo', 'build', '--locked', '--release', '--target', target, '--bins')
     native = ROOT / 'native'
     native.mkdir(exist_ok=True)
-    shutil.copy2(ROOT / 'target' / target / 'release' / filename, native / filename)
+    for name in (BINARY, CLI):
+        filename = name + ('.exe' if WIN else '')
+        shutil.copy2(ROOT / 'target' / target / 'release' / filename, native / filename)
     OUTPUT.mkdir(exist_ok=True)
     version = tomllib.loads((ROOT / 'Cargo.toml').read_text())['package']['version']
     return build_windows(version) if WIN else build_mac(version)
+
+
+def check_console(helper):
+    git = shutil.which('git')
+    with tempfile.TemporaryDirectory() as folder:
+        base = Path(folder)
+        if WIN:
+            wrapper = helper.parents[1] / 'wrapper/git.exe'
+        else:
+            wrapper = base / 'git'
+            wrapper.symlink_to(helper)
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=str(base / 'config'), GIT_CONFIG_NOSYSTEM='1',
+                   PATH=str(wrapper.parent) + os.pathsep + os.environ['PATH'])
+        subprocess.run([git, 'init', '-q'], check=True, cwd=base, env=env)
+        report = dict(bytes=helper.stat().st_size)
+        for op, arg in [('status', '--porcelain'), ('rev-parse', '--git-dir')]:
+            samples = []
+            for exe in (git, wrapper):
+                times = []
+                for _ in range(11):
+                    start = time.perf_counter()
+                    result = subprocess.run([exe, op, arg], cwd=base, env=env, capture_output=True,
+                                            timeout=10, check=True)
+                    times.append((time.perf_counter() - start) * 1000)
+                samples.append(statistics.median(times))
+                if exe == git:
+                    expected = result.stdout
+                else:
+                    assert result.stdout == expected
+            report[op] = dict(gitMs=samples[0], wrapperMs=samples[1], ratio=samples[1] / samples[0])
+        return report
 
 
 def install_windows(setup):
     target = Path(os.environ['LOCALAPPDATA']) / 'GitBoost'
     if target.exists():
         raise RuntimeError(f'Refusing to replace {target}')
+    msi = setup.with_name(setup.name.replace('-setup.exe', '_en-US.msi'))
+    machine = Path(os.environ['ProgramFiles']) / 'GitBoost'
+    if machine.exists():
+        raise RuntimeError(f'Refusing to replace {machine}')
+    run('msiexec', '/i', msi, '/qn', '/norestart')
+    try:
+        compare_windows_install(machine)
+    finally:
+        run('msiexec', '/x', msi, '/qn', '/norestart')
+    assert all(not (machine / name).exists() for name in WIN_BINARIES)
     run(setup, '/S')
+    compare_windows_install(target)
+    run(setup, '/S')  # In-place reinstall must update both commands.
     exe = target / (BINARY + '.exe')
-    assert filecmp.cmp(exe, ROOT / 'native' / exe.name, shallow=False)
+    compare_windows_install(target)
     assert (target / 'Uninstall.exe').is_file()
     return exe
 
@@ -240,8 +312,10 @@ if __name__ == '__main__':
         (ROOT / 'native/revision.txt').write_text(os.environ['GITHUB_SHA'])
         with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as env:
             print('GITBOOST_EXECUTABLE=' + str(exe), file=env)
+            helper = exe.parent / 'bin/gitboost.exe' if WIN else exe.parents[1] / 'Helpers' / CLI
+            print('GITBOOST_TEST_CLI=' + str(helper), file=env)
         data = dict(file=package.name, sha256=hashlib.sha256(package.read_bytes()).hexdigest(),
-                    revision=os.environ['GITHUB_SHA'], installed=True, verified=True)
+                    revision=os.environ['GITHUB_SHA'], installed=True, verified=True, console=check_console(helper))
     elif sys.argv[1:] == ['check']:
         data = json.loads(report.read_bytes())
         check_installed_launch(Path(os.environ['GITBOOST_EXECUTABLE']))

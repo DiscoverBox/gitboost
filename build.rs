@@ -4,6 +4,7 @@ fn main() {
         && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
     {
         println!("cargo:rustc-link-arg-bin=GitBoost=/DEBUG:NONE");
+        println!("cargo:rustc-link-arg-bin=gitboost-cli=/DEBUG:NONE");
     }
     #[cfg(windows)]
     {

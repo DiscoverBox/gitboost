@@ -19,6 +19,11 @@ Section
   File "..\..\native\GitBoost.exe"
   File "..\..\LICENSE"
   File "..\..\NOTICE"
+  SetOutPath "$INSTDIR\bin"
+  File /oname=gitboost.exe "..\..\native\gitboost-cli.exe"
+  SetOutPath "$INSTDIR\wrapper"
+  File /oname=git.exe "..\..\native\gitboost-cli.exe"
+  SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortcut "$SMPROGRAMS\GitBoost.lnk" "$INSTDIR\GitBoost.exe"
   WriteRegStr HKCU "${UNINSTALL}" "DisplayName" "GitBoost"
@@ -28,6 +33,10 @@ Section
 SectionEnd
 
 Section "Uninstall"
+  ExecWait '"$INSTDIR\GitBoost.exe" --remove-entries' $0
+  StrCmp $0 0 +3
+    MessageBox MB_OK "Exit GitBoost and restore Git configuration before uninstalling." /SD IDOK
+    Abort
   ClearErrors
   Delete "$INSTDIR\GitBoost.exe"
   IfErrors 0 +3
@@ -42,6 +51,10 @@ Section "Uninstall"
     DeleteRegValue HKCU "${RUN}" "GitBoostIsolated"
   DeleteRegKey HKCU "${UNINSTALL}"
   Delete "$SMPROGRAMS\GitBoost.lnk"
+  Delete "$INSTDIR\wrapper\git.exe"
+  Delete "$INSTDIR\bin\gitboost.exe"
+  RMDir "$INSTDIR\wrapper"
+  RMDir "$INSTDIR\bin"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\NOTICE"
   Delete "$INSTDIR\Uninstall.exe"

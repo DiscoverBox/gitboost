@@ -28,14 +28,14 @@ static PROBES: Semaphore = Semaphore::const_new(8);
 struct CacheEntry {
     // A successful probe alone does not identify a Git operation. Record
     // when this listener actually routed a read, including cache hits.
-    last_redirect: Option<Mutex<DateTime<Utc>>>,
+    last_redirect: Option<Mutex<Option<DateTime<Utc>>>>,
     checked_at: Instant,
     ttl: Duration,
 }
 
-pub type Recheck = Arc<dyn Fn(String) + Send + Sync>;
+pub type Recheck = Arc<dyn Fn(String, bool) + Send + Sync>;
 
-struct Discovery {
+pub(crate) struct Discovery {
     node: NodeDefinition,
     on_probe_failure: Option<Recheck>,
     last_recheck: Mutex<Option<Instant>>,
@@ -61,7 +61,11 @@ impl Discovery {
         Some(self.node.id.clone())
     }
 
-    async fn readable(&self, repository: String) -> bool {
+    pub(crate) fn invalidate(&self, repository: &str) {
+        self.cache.lock().remove(repository);
+    }
+
+    pub(crate) async fn readable(&self, repository: String, redirect: bool) -> bool {
         // Share one probe per repository. Never hold the cache lock across Git.
         let entry = {
             let mut cache = self.cache.lock();
@@ -93,12 +97,12 @@ impl Discovery {
                     if let (Some(notify), Some(id)) =
                         (&self.on_probe_failure, self.request_recheck())
                     {
-                        notify(id);
+                        notify(id, !redirect);
                     }
                 }
                 Ok::<_, tokio::sync::TryAcquireError>(CacheEntry {
                     last_redirect: matches!(probe, Ok(Ok(RepositoryProbeStatus::Readable)))
-                        .then(|| Mutex::new(Utc::now())),
+                        .then(|| Mutex::new(None)),
                     checked_at: Instant::now(),
                     ttl: if transport_failure {
                         RECHECK_INTERVAL
@@ -113,7 +117,9 @@ impl Discovery {
             ..
         }) = result
         {
-            *at.lock() = Utc::now();
+            if redirect {
+                *at.lock() = Some(Utc::now());
+            }
             return true;
         }
         false
@@ -176,7 +182,7 @@ async fn redirect(State(state): State<Arc<Discovery>>, method: Method, uri: Uri)
     let Some(repository) = repository_path(path) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let base = if query == "service=git-upload-pack" && state.readable(repository).await {
+    let base = if query == "service=git-upload-pack" && state.readable(repository, true).await {
         &state.node.rewrite_base
     } else {
         "https://github.com/"
@@ -188,7 +194,7 @@ async fn redirect(State(state): State<Arc<Discovery>>, method: Method, uri: Uri)
 // also discards any late probe results for the previous node.
 pub struct DiscoveryRouter {
     pub port: u16,
-    state: Arc<Discovery>,
+    pub(crate) state: Arc<Discovery>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -205,7 +211,7 @@ impl DiscoveryRouter {
         let repository = repository_path(path.strip_suffix('/').unwrap_or(path))?;
         let mut cache = self.state.cache.lock();
         let entry = cache.get(&repository)?.get()?;
-        let redirected = *entry.last_redirect.as_ref()?.lock();
+        let redirected = (*entry.last_redirect.as_ref()?.lock())?;
         let elapsed = redirected
             .signed_duration_since(trace.occurred_at)
             .to_std()
@@ -318,7 +324,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let read = |url: &str| rt.block_on(state.readable(url.to_owned()));
+        let read = |url: &str| rt.block_on(state.readable(url.to_owned(), true));
         // The empty repository has no HEAD. A real commit changes the upstream,
         // but the cached negative answer must hold until expiration.
         assert!(!read(key));
@@ -343,6 +349,15 @@ mod tests {
                 .checked_at -= CACHE_TTL;
         };
         expire();
+        assert!(rt.block_on(state.readable(key.to_owned(), false)));
+        assert!(state.cache.lock()[key]
+            .get()
+            .unwrap()
+            .last_redirect
+            .as_ref()
+            .unwrap()
+            .lock()
+            .is_none());
         assert!(read(key));
         std::fs::rename(&repo, dir.path().join("offline")).unwrap();
         assert!(read(key));
@@ -516,7 +531,7 @@ mod tests {
         };
         let router = DiscoveryRouter::listen(Arc::new(Discovery::new(
             node.clone(),
-            Some(Arc::new(move |id| tx.send(id).unwrap())),
+            Some(Arc::new(move |id, _| tx.send(id).unwrap())),
         )))
         .unwrap();
         let path = "/owner/repo/info/refs?service=git-upload-pack";

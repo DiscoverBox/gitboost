@@ -13,6 +13,16 @@ pub trait Desktop: Clone + Send + Sync + 'static {
     fn usage_changed(&self) {}
 }
 
+pub fn profile_path(system: bool) -> Result<std::path::PathBuf, String> {
+    Ok(dirs::data_dir()
+        .ok_or("无法定位应用数据目录")?
+        .join(if system {
+            "pro.gitboost.desktop"
+        } else {
+            "pro.gitboost.iced"
+        }))
+}
+
 // Keep the handle alive until process exit. A stale lock file is harmless.
 pub fn lock_profile(root: &Path) -> Result<File, String> {
     std::fs::create_dir_all(root).map_err(|e| format!("无法创建配置目录：{e}"))?;
@@ -32,14 +42,11 @@ pub fn lock_profile(root: &Path) -> Result<File, String> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    #[cfg(not(windows))]
     use std::sync::Arc;
 
-    #[cfg(not(windows))]
     #[derive(Clone)]
     pub struct TestDesktop(pub Arc<AppCore>, pub Arc<McpServer>);
 
-    #[cfg(not(windows))]
     impl Desktop for TestDesktop {
         fn core(&self) -> &AppCore {
             &self.0

@@ -106,7 +106,7 @@ fn command_from_argv(argv: &[String]) -> String {
         .unwrap_or_else(|| "git".into())
 }
 
-fn bind_listener(path: &Path) -> std::io::Result<Socket> {
+pub(crate) fn bind_listener(path: &Path) -> std::io::Result<Socket> {
     let listener = Socket::new(Domain::UNIX, Type::STREAM, None)?;
     listener.bind(&SockAddr::unix(path)?)?;
     listener.listen(128)?;
@@ -207,13 +207,20 @@ pub fn start_listener(app: impl Desktop) -> Result<(), String> {
 }
 
 pub fn start_failed_node_recheck(app: impl Desktop, node_id: String) {
+    start_recheck(app, node_id, false);
+}
+
+pub fn start_recheck(app: impl Desktop, node_id: String, smart: bool) {
     std::thread::spawn(move || {
-        let result = app.core().recheck_failed_node(&node_id);
+        let result = app.core().recheck(&node_id, smart);
         match result {
             Ok(FailoverOutcome::Skipped) => {}
             Ok(outcome) => {
                 if let Ok(snapshot) = app.core().snapshot() {
                     app.snapshot_updated(snapshot);
+                }
+                if smart {
+                    return;
                 }
                 match outcome {
                     FailoverOutcome::Switched { from, to } => {

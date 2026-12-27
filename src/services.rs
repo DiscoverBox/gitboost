@@ -53,11 +53,14 @@ impl Services {
     pub fn start(&self) -> Result<AppSnapshot, String> {
         // Keep only the event sender in the router so it cannot keep AppCore alive.
         let events = self.events.clone();
-        let _ = self.core.on_probe_failure.set(Arc::new(move |id| {
-            let _ = events.unbounded_send(Message::ProbeFailed(id));
+        let _ = self.core.on_probe_failure.set(Arc::new(move |id, smart| {
+            let _ = events.unbounded_send(Message::ProbeFailed(id, smart));
         }));
         if let Err(e) = usage::start_listener(self.clone()) {
             self.core.usage_listener_failed(&e);
+            self.error(e);
+        }
+        if let Err(e) = gitboost::control::start(self.clone()) {
             self.error(e);
         }
         if let Err(e) = self.core.refresh_registered_configuration() {

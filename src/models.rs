@@ -10,6 +10,8 @@ pub const DEFAULT_HEALTH_CHECK_MINUTES: u32 = 24 * 60;
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     pub schema_version: u32,
+    #[serde(default)]
+    pub smart_retry: bool,
     pub acceleration_enabled: bool,
     pub route_scope: RouteScope,
     #[serde(default = "default_true")]
@@ -38,6 +40,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
+            smart_retry: false,
             acceleration_enabled: false,
             route_scope: RouteScope::Allowlist,
             auto_discover_public_repos: true,
@@ -125,6 +128,8 @@ pub struct HealthSummary {
     pub checked_at: Option<DateTime<Utc>>,
     pub failure_reason: Option<String>,
     #[serde(default)]
+    pub slow_until: Option<DateTime<Utc>>,
+    #[serde(default)]
     pub recent_latencies_ms: Vec<u64>,
 }
 
@@ -139,6 +144,7 @@ impl Default for HealthSummary {
             consecutive_failures: 0,
             checked_at: None,
             failure_reason: None,
+            slow_until: None,
             recent_latencies_ms: vec![],
         }
     }
@@ -274,6 +280,8 @@ pub struct CompletedTrace {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<u8>,
     pub id: String,
     pub occurred_at: DateTime<Utc>,
     pub command: String,

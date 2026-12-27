@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod services;
+mod shell;
 #[cfg(test)]
 mod tests;
 #[cfg(any(windows, target_os = "macos"))]
@@ -103,13 +104,41 @@ fn system_profile(args: impl IntoIterator<Item = std::ffi::OsString>) -> bool {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let system_git = system_profile(std::env::args_os().skip(1));
     let background = std::env::args_os().any(|arg| arg == "--background");
-    let root = dirs::data_dir()
-        .ok_or("无法定位应用数据目录")?
-        .join(if system_git {
-            "pro.gitboost.desktop"
-        } else {
-            "pro.gitboost.iced"
-        });
+    let root = desktop::profile_path(system_git)?;
+    #[cfg(windows)]
+    if std::env::args_os().any(|arg| arg == "--remove-entries") {
+        // MSI and NSIS may coexist. Only remove Run entries pointing to this executable.
+        let exe = std::env::current_exe()?;
+        use winreg::{
+            enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE},
+            RegKey,
+        };
+        if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+            KEY_READ | KEY_WRITE,
+        ) {
+            for (name, args) in [
+                ("GitBoost", "--background"),
+                ("GitBoostIsolated", "--background --isolated"),
+            ] {
+                if key
+                    .get_value::<String, _>(name)
+                    .is_ok_and(|value| value == format!("\"{}\" {args}", exe.display()))
+                {
+                    key.delete_value(name)?;
+                }
+            }
+        }
+        if system_git
+            && root.join("entrypoints.json").exists()
+            && let Ok(entries) = shell::Entries::current()
+        {
+            let core = AppCore::new(root)?;
+            entries.apply(shell::Mode::Remove)?;
+            core.restore_git_config()?;
+        }
+        return Ok(());
+    }
     #[cfg(windows)]
     let foreground = if system_git {
         let Some(event) = tray::claim_instance(background)? else {
@@ -197,6 +226,7 @@ enum Page {
 }
 
 enum Dialog {
+    Retry(shell::Entries),
     Consent,
     Discovery,
     Notices,
@@ -222,6 +252,8 @@ enum Job {
     Load,
     ReadLog,
     Mcp(bool),
+    Retry(bool),
+    Detect,
     #[cfg(any(windows, target_os = "macos"))]
     Login(bool),
     Acceleration(bool),
@@ -255,6 +287,7 @@ enum Job {
 #[derive(Debug, Clone)]
 enum ResultData {
     Snapshot(AppSnapshot),
+    Access(AppSnapshot, String),
     Conflict(String),
     Report(DiagnosticReport),
     Download(DownloadAttempt),
@@ -290,7 +323,40 @@ impl Job {
                 core.enable_with_progress(replace, progress)?
             }
             Self::Acceleration(false) => core.set_acceleration(false, false)?,
-            Self::Restore => core.restore_git_config()?,
+            Self::Restore => {
+                if services.system_git
+                    && desktop::profile_path(true)?
+                        .join("entrypoints.json")
+                        .exists()
+                {
+                    shell::Entries::current()?.apply(shell::Mode::Remove)?;
+                }
+                core.restore_git_config()?
+            }
+            Self::Retry(enabled) => {
+                if services.system_git {
+                    let entries = shell::Entries::current()?;
+                    entries.apply(if *enabled {
+                        shell::Mode::Enable
+                    } else {
+                        shell::Mode::Explicit
+                    })?;
+                    let snapshot = core.set_smart_retry(*enabled)?;
+                    let status = if *enabled {
+                        entries.detect()
+                    } else {
+                        "未接入，请重开终端或运行 hash -r".into()
+                    };
+                    return Ok(ResultData::Access(snapshot, status));
+                }
+                core.set_smart_retry(*enabled)?
+            }
+            Self::Detect => {
+                return Ok(ResultData::Access(
+                    core.snapshot()?,
+                    shell::Entries::current()?.detect(),
+                ));
+            }
             Self::Scope(scope) => core.set_route_scope(*scope, false)?,
             Self::ConfirmAllowlist => core.set_route_scope(RouteScope::Allowlist, true)?,
             Self::Discovery(enabled) => core.set_auto_discover_public_repos(*enabled)?,
@@ -368,7 +434,7 @@ struct Completion {
 enum Message {
     External(Box<AppSnapshot>),
     UsageChanged,
-    ProbeFailed(String),
+    ProbeFailed(String, bool),
     Notices,
     EnableDiscovery,
     Error(String),
@@ -420,6 +486,8 @@ struct App {
     busy: Option<Job>,
     progress: Option<(usize, usize)>,
     dialog: Option<Dialog>,
+    access: String,
+    wrapper: Option<String>,
     input: String,
     notice: Option<(String, bool)>,
     revision: u64,
@@ -453,6 +521,8 @@ impl App {
             #[cfg(any(windows, target_os = "macos"))]
             tray: None,
             dialog: None,
+            access: "需重开终端，请检测新会话".into(),
+            wrapper: None,
             input: String::new(),
             notice: None,
             revision: 0,
@@ -548,6 +618,20 @@ impl App {
     fn run(&mut self, job: Job) -> Task<Message> {
         if self.busy.is_some() {
             return Task::none();
+        }
+        if matches!(job, Job::Retry(true)) && self.services.system_git {
+            if let Some(Dialog::Retry(confirmed)) = &self.dialog {
+                match shell::Entries::current() {
+                    Ok(entries) if entries.preview() == confirmed.preview() => self.dialog = None,
+                    _ => return self.notify("终端配置已变化，请重新确认。", true),
+                }
+            } else {
+                match shell::Entries::current() {
+                    Ok(entries) => self.dialog = Some(Dialog::Retry(entries)),
+                    Err(error) => return self.notify(error, true),
+                }
+                return Task::none();
+            }
         }
         if matches!(job, Job::Acceleration(true))
             && self
@@ -673,6 +757,14 @@ impl App {
         };
         let note = match completion.result {
             Err(e) => return self.notify(e, true),
+            Ok(ResultData::Access(s, status)) => {
+                self.wrapper = shell::Entries::current()
+                    .ok()
+                    .map(|e| e.wrapper().display().to_string());
+                self.apply_snapshot(s);
+                self.access = status;
+                String::new()
+            }
             Ok(ResultData::Conflict(target)) => {
                 self.dialog = Some(Dialog::Conflict(target));
                 return Task::none();
@@ -781,8 +873,8 @@ impl App {
     fn handle_message(&mut self, msg: Message) -> Task<Message> {
         match msg {
             Message::Exit => return iced::exit(),
-            Message::ProbeFailed(id) => {
-                gitboost::usage::start_failed_node_recheck(self.services.clone(), id)
+            Message::ProbeFailed(id, smart) => {
+                gitboost::usage::start_recheck(self.services.clone(), id, smart)
             }
             Message::Notices => self.dialog = Some(Dialog::Notices),
             Message::EnableDiscovery => self.dialog = Some(Dialog::Discovery),
@@ -871,6 +963,15 @@ impl App {
                 );
                 return if page == Page::Usage {
                     Task::batch([scroll, self.run(Job::ReadLog)])
+                } else if page == Page::Settings
+                    && self.services.system_git
+                    && self.wrapper.is_none()
+                    && self
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.settings.smart_retry)
+                {
+                    Task::batch([scroll, self.run(Job::Detect)])
                 } else if page == Page::Overview {
                     Task::batch([scroll, self.run(Job::Load)])
                 } else {

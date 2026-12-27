@@ -118,7 +118,12 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   try {
     const binary = process.argv[2];
     assert.ok(binary, "用法：node scripts/verify-release-binary.mjs <executable>");
-    const report = inspectReleaseBinary(readFileSync(binary));
+    const bytes = readFileSync(binary);
+    const report = inspectReleaseBinary(bytes);
+    if (process.argv.includes("--console") && report.format === "PE x64") {
+      const optional = bytes.readUInt32LE(0x3c) + 24;
+      assert.equal(bytes.readUInt16LE(optional + 68), 3, "gitboost-cli 必须是 Windows 控制台程序");
+    }
     if (report.format === "Mach-O ARM64") {
       execFileSync("codesign", ["--verify", "--strict", binary], { stdio: "inherit" });
     }

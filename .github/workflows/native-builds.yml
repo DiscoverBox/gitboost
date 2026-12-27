@@ -88,7 +88,9 @@ jobs:
         run: python -u scripts/desktop/package.py install
       - name: Check installed release binary
         shell: bash
-        run: node scripts/verify-release-binary.mjs "$GITBOOST_EXECUTABLE" > native-report.json
+        run: |
+          node scripts/verify-release-binary.mjs "$GITBOOST_EXECUTABLE" > native-report.json
+          node scripts/verify-release-binary.mjs "$GITBOOST_TEST_CLI" --console > console-report.json
       - name: Test Rust core, UI interactions and layouts
         env:
           GITBOOST_SCREENSHOTS: ${{ github.workspace }}/iced-screens
@@ -121,6 +123,7 @@ jobs:
           path: |
             install-check.json
             native-report.json
+            console-report.json
             desktop.json
             trial.json
             residency.json

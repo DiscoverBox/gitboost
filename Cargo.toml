@@ -5,6 +5,11 @@ description = "A local GitHub HTTPS read accelerator for macOS and Windows"
 license = "GPL-3.0-only"
 edition = "2024"
 publish = false
+default-run = "GitBoost"
+
+[[bin]]
+name = "gitboost-cli"
+path = "src/cli.rs"
 
 [[bin]]
 name = "GitBoost"
@@ -35,6 +40,9 @@ url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 wait-timeout = "0.2"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 pretty_assertions = "1"
 iced_runtime = "0.14"
@@ -47,7 +55,7 @@ rfd = { version = "0.16", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.10"
-windows-sys = { version = "0.60", features = ["Win32_Security", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.60", features = ["Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 iced = { version = "0.14", default-features = false, features = ["advanced"] }

@@ -260,6 +260,7 @@ mod tests {
 
     fn usage_event(id: &str, occurred_at: DateTime<Utc>) -> UsageEvent {
         UsageEvent {
+            attempts: None,
             id: id.into(),
             occurred_at,
             command: "clone".into(),

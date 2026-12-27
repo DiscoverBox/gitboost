@@ -18,6 +18,16 @@
                         WorkingDirectory="INSTALLDIR" Advertise="yes" Icon="GitBoost.ico"/>
             </File>
           </Component>
+          <Directory Id="CliDir" Name="bin">
+            <Component Id="ExplicitEntry" Guid="*" Win64="yes">
+              <File Id="CliExe" Name="gitboost.exe" Source="native\gitboost-cli.exe" KeyPath="yes"/>
+            </Component>
+          </Directory>
+          <Directory Id="WrapperDir" Name="wrapper">
+            <Component Id="GitEntry" Guid="*" Win64="yes">
+              <File Id="WrapperExe" Name="git.exe" Source="native\gitboost-cli.exe" KeyPath="yes"/>
+            </Component>
+          </Directory>
           <Component Id="DesktopLicense" Guid="*" Win64="yes">
             <File Id="License" Source="LICENSE" KeyPath="yes"/>
           </Component>
@@ -29,8 +39,15 @@
     </Directory>
     <Feature Id="Complete" Title="GitBoost" Level="1">
       <ComponentRef Id="DesktopApp"/>
+      <ComponentRef Id="ExplicitEntry"/>
+      <ComponentRef Id="GitEntry"/>
       <ComponentRef Id="DesktopLicense"/>
       <ComponentRef Id="DesktopNotice"/>
     </Feature>
+    <CustomAction Id="RemoveEntries" FileKey="GitBoostExe" ExeCommand="--remove-entries"
+                  Execute="deferred" Impersonate="yes" Return="check"/>
+    <InstallExecuteSequence>
+      <Custom Action="RemoveEntries" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+    </InstallExecuteSequence>
   </Product>
 </Wix>
