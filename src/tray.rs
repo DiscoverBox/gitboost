@@ -15,6 +15,8 @@ pub enum Event {
 
 pub fn events() -> impl Stream<Item = Event> {
     let (sender, receiver) = mpsc::unbounded();
+    #[cfg(target_os = "macos")]
+    listen_for_reopen(sender.clone());
     let click = sender.clone();
     TrayIconEvent::set_event_handler(Some(move |event| {
         if matches!(
@@ -38,6 +40,40 @@ pub fn events() -> impl Stream<Item = Event> {
         });
     }));
     receiver
+}
+
+// Winit owns the application delegate and requires its original instance.
+// Add only the optional Dock/Finder callback, leaving ordinary activation alone.
+#[cfg(target_os = "macos")]
+fn listen_for_reopen(sender: mpsc::UnboundedSender<Event>) {
+    use block2::RcBlock;
+    use objc2::{
+        ffi,
+        runtime::{AnyObject, Bool},
+        sel, ProtocolType,
+    };
+    use objc2_app_kit::{NSApp, NSApplication, NSApplicationDelegate};
+
+    let app = NSApp(objc2::MainThreadMarker::new().expect("AppKit event thread"));
+    let delegate = app.delegate().expect("Winit application delegate");
+    let object: &AnyObject = (*delegate).as_ref();
+    let selector = sel!(applicationShouldHandleReopen:hasVisibleWindows:);
+    let protocol = <dyn NSApplicationDelegate>::protocol().unwrap();
+    let reopen = RcBlock::new(move |_: &AnyObject, _: &NSApplication, _: Bool| {
+        let _ = sender.unbounded_send(Event::Show);
+        Bool::NO
+    });
+
+    // SAFETY: The runtime copies the block. Its parameters are the delegate
+    // and the two method arguments, with BOOL matching AppKit on each CPU.
+    unsafe {
+        let method = ffi::protocol_getMethodDescription(protocol, selector, Bool::NO, Bool::YES);
+        let class = std::ptr::from_ref(object.class()).cast_mut();
+        let imp = ffi::imp_implementationWithBlock(RcBlock::as_ptr(&reopen).cast());
+        if !ffi::class_addMethod(class, selector, imp, method.types).as_bool() {
+            ffi::imp_removeBlock(imp);
+        }
+    }
 }
 
 pub struct Tray {

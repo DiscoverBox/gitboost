@@ -185,8 +185,14 @@ def check_desktop(report):
         wait_for(lambda: ui.tray(pid), 'tray icon')
         report['tray'] = True
         for cycle in range(1, 11):
-            ui.tray_click(pid)
-            wait_for(lambda: check(proc, True), 'main window')
+            if not WIN and cycle in (1, 2):
+                # LaunchServices sends the same reopen event as a Dock click.
+                # Exercise both background startup and closing the last window.
+                subprocess.run(['open', exe.parents[2]], check=True, timeout=10)
+                wait_for(lambda: check(proc, True) and ui.foreground(pid), 'Dock reopen')
+            else:
+                ui.tray_click(pid)
+                wait_for(lambda: check(proc, True), 'main window')
             time.sleep(2)
             if cycle in (1, 10):
                 measure(proc, report, f'open{cycle}')
