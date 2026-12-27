@@ -25,7 +25,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      # Resolve rust-toolchain.toml once before parallel Node tests invoke rustc.
+      - name: Install the pinned Rust toolchain
+        run: rustc --version
       - uses: actions/setup-node@v4
         with:
           node-version: 22
