@@ -122,7 +122,7 @@ Windows 安装包默认按未签名软件处理；只有下载的安装包通过
 ### 环境准备
 
 - Node.js 22
-- Rust stable 工具链
+- Rust 工具链（使用 rustup 按 [rust-toolchain.toml](rust-toolchain.toml) 选择版本）
 - npm
 - 系统 Git（Windows 使用 Git for Windows）
 

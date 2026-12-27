@@ -70,7 +70,7 @@ fn main() {
  }
 }
 `);
-  capture(compiler, ["--edition=2021", "-O", source, "-o", wrapper]);
+  capture(compiler, ["--edition=2024", "-O", source, "-o", wrapper]);
   return wrapper;
 }
 

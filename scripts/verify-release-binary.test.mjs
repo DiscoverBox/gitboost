@@ -53,7 +53,7 @@ test("checks actual native Rust executables and detects disabled stripping and B
   const compile = (strip, extra = []) => {
     const link = process.platform === "win32" && strip === "symbols"
       ? ["-C", "link-arg=/DEBUG:NONE"] : [];
-    execFileSync("rustc", ["--edition=2021", "-O", "-C", `strip=${strip}`, source, "-o", executable, ...link, ...extra]);
+    execFileSync("rustc", ["--edition=2024", "-O", "-C", `strip=${strip}`, source, "-o", executable, ...link, ...extra]);
     return readFileSync(executable);
   };
   assert.equal(inspectReleaseBinary(compile("symbols")).stripped, true);
@@ -66,7 +66,7 @@ test("checks actual native Rust executables and detects disabled stripping and B
   if (process.platform === "darwin") {
     extra = ["-C", `link-arg=-Wl,-sectcreate,__TEXT,__bla,${payload}`];
   } else {
-    writeFileSync(source, '#[used]\n#[no_mangle]\n#[link_section=".bla"]\nstatic GITBOOST_BLA_PAYLOAD: [u8; 3] = *b"BLA";\nfn main() {}\n');
+    writeFileSync(source, '#[used]\n#[unsafe(no_mangle)]\n#[unsafe(link_section = ".bla")]\nstatic GITBOOST_BLA_PAYLOAD: [u8; 3] = *b"BLA";\nfn main() {}\n');
     extra = ["-C", "link-arg=/INCLUDE:GITBOOST_BLA_PAYLOAD", "-C", "link-arg=/SECTION:.bla,R"];
   }
   assert.throws(() => inspectReleaseBinary(compile("symbols", extra)), /不应包含 BLA/);

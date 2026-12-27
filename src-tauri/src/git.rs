@@ -1257,13 +1257,13 @@ mod tests {
                 ),
             )
             .unwrap();
-            let status = Command::new(std::env::current_exe().unwrap())
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            child
                 .args([
                     "--exact",
                     "git::tests::isolated_effective_urls_ignore_the_registered_live_config",
                     "--nocapture",
                 ])
-                .env(MARKER, "1")
                 .env("GIT_CONFIG_GLOBAL", &global)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_COUNT", "2")
@@ -1274,13 +1274,23 @@ mod tests {
                 .env("GIT_CONFIG_VALUE_0", "https://github.com/openai/codex.git")
                 .env("GIT_CONFIG_KEY_1", "credential.helper")
                 .env("GIT_CONFIG_VALUE_1", "dynamic-helper")
+                .env("GIT_ASKPASS", directory.path().join("missing-askpass"))
+                .env("SSH_ASKPASS", directory.path().join("missing-ssh-askpass"));
+            let status = child
+                .env(MARKER, "isolated")
                 .env("GIT_DIR", directory.path().join("missing.git"))
                 .env("GIT_WORK_TREE", directory.path())
-                .env("GIT_ASKPASS", directory.path().join("missing-askpass"))
-                .env("SSH_ASKPASS", directory.path().join("missing-ssh-askpass"))
                 .status()
                 .unwrap();
             assert!(status.success(), "isolated Git environment test failed");
+            assert!(!directory.path().join("missing.git").exists());
+            let status = child
+                .env(MARKER, "user")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .status()
+                .unwrap();
+            assert!(status.success(), "user Git environment test failed");
             return;
         }
 
@@ -1293,6 +1303,14 @@ mod tests {
         .unwrap();
 
         let original = "https://github.com/openai/codex.git";
+        if std::env::var(MARKER).unwrap() == "user" {
+            let (conflicted, _) = effective_urls(&candidate, original).unwrap();
+            assert_eq!(
+                conflicted,
+                "https://dynamic.example/https://github.com/openai/codex.git"
+            );
+            return;
+        }
         let (fetch, _) = effective_urls_isolated(&candidate, original).unwrap();
         assert_eq!(
             fetch,
@@ -1308,14 +1326,6 @@ mod tests {
         .unwrap();
         assert!(helpers.status.success());
         assert_eq!(String::from_utf8_lossy(&helpers.stdout).trim(), "");
-
-        std::env::remove_var("GIT_DIR");
-        std::env::remove_var("GIT_WORK_TREE");
-        let (conflicted, _) = effective_urls(&candidate, original).unwrap();
-        assert_eq!(
-            conflicted,
-            "https://dynamic.example/https://github.com/openai/codex.git"
-        );
     }
 
     #[test]

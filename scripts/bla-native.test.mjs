@@ -40,8 +40,8 @@ test("links a real Windows read-only PE section and executes the resulting progr
   const data = Array.from(payload).join(",");
   const source = path.join(directory, "probe.rs");
   const binary = path.join(directory, "probe.exe");
-  writeFileSync(source, `#[used]\n#[no_mangle]\n#[link_section=".bla"]\nstatic GITBOOST_BLA_PAYLOAD: [u8; ${payload.length}] = [${data}];\nfn main() { println!("BLA fixture OK"); }\n`);
-  execFileSync("rustc", ["--edition=2021", "-O", source, "-o", binary,
+  writeFileSync(source, `#[used]\n#[unsafe(no_mangle)]\n#[unsafe(link_section = ".bla")]\nstatic GITBOOST_BLA_PAYLOAD: [u8; ${payload.length}] = [${data}];\nfn main() { println!("BLA fixture OK"); }\n`);
+  execFileSync("rustc", ["--edition=2024", "-O", source, "-o", binary,
     "-C", "link-arg=/INCLUDE:GITBOOST_BLA_PAYLOAD", "-C", "link-arg=/SECTION:.bla,R"]);
   assert.match(execFileSync(binary, { encoding: "utf8" }), /BLA fixture OK/);
   const bytes = readFileSync(binary);

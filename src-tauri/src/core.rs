@@ -4597,50 +4597,10 @@ pub(crate) mod tests {
         assert!(!git::include_registered(&core.paths.gitconfig));
     }
 
-    #[test]
-    #[ignore = "requires live system-node and GitHub access"]
-    fn core_workflow_applies_verifies_persists_and_restores_git_routing() {
-        if rerun_with_isolated_git(
-            "core::tests::core_workflow_applies_verifies_persists_and_restores_git_routing",
-            "GITBOOST_CORE_WORKFLOW_CHILD",
-        ) {
-            return;
-        }
-
-        fn git(repository: &Path, arguments: &[&str]) -> String {
-            let output = std::process::Command::new("git")
-                .args(arguments)
-                .current_dir(repository)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "git {arguments:?} failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            String::from_utf8_lossy(&output.stdout).trim().to_string()
-        }
-
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().join("app-data");
-        let core = AppCore::new(root.clone()).unwrap();
-
+    fn probe_system_nodes_with_inherited_git_config(root: PathBuf) {
+        let core = AppCore::new(root).unwrap();
         let catalog = fetch_system_catalog().unwrap();
         core.apply_system_catalog(&catalog).unwrap();
-
-        // Production probes must remain anonymous even when the launching user has
-        // a more-specific rewrite, repository context, or credential helper configured.
-        let clean_global = std::env::var_os("GIT_CONFIG_GLOBAL").unwrap();
-        let hostile_global = directory.path().join("hostile.gitconfig");
-        fs::write(&hostile_global, "[credential]\n\thelper = store\n").unwrap();
-        std::env::set_var("GIT_CONFIG_GLOBAL", &hostile_global);
-        std::env::set_var("GIT_CONFIG_COUNT", "2");
-        std::env::set_var("GIT_CONFIG_KEY_0", "url.http://127.0.0.1:9/.insteadOf");
-        std::env::set_var("GIT_CONFIG_VALUE_0", TEST_REPOSITORY);
-        std::env::set_var("GIT_CONFIG_KEY_1", "credential.helper");
-        std::env::set_var("GIT_CONFIG_VALUE_1", "store");
-        std::env::set_var("GIT_DIR", directory.path().join("missing.git"));
-        std::env::set_var("GIT_WORK_TREE", directory.path());
 
         let progress = Mutex::new(Vec::new());
         let started = std::sync::Barrier::new(2);
@@ -4666,19 +4626,6 @@ pub(crate) mod tests {
         })
         .unwrap();
 
-        std::env::set_var("GIT_CONFIG_GLOBAL", clean_global);
-        for key in [
-            "GIT_CONFIG_COUNT",
-            "GIT_CONFIG_KEY_0",
-            "GIT_CONFIG_VALUE_0",
-            "GIT_CONFIG_KEY_1",
-            "GIT_CONFIG_VALUE_1",
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-        ] {
-            std::env::remove_var(key);
-        }
-
         let owner_result = owner_result.into_inner().unwrap().unwrap();
         assert_eq!(
             owner_result
@@ -4702,7 +4649,61 @@ pub(crate) mod tests {
                 .map(|completed| (completed, AUTO_POOL_NODE_TARGET))
                 .collect::<Vec<_>>()
         );
+    }
 
+    #[test]
+    #[ignore = "requires live system-node and GitHub access"]
+    fn core_workflow_applies_verifies_persists_and_restores_git_routing() {
+        const TEST: &str =
+            "core::tests::core_workflow_applies_verifies_persists_and_restores_git_routing";
+        const PROBE_ROOT: &str = "GITBOOST_CORE_PROBE_ROOT";
+        if rerun_with_isolated_git(TEST, "GITBOOST_CORE_WORKFLOW_CHILD") {
+            return;
+        }
+        if let Some(root) = std::env::var_os(PROBE_ROOT) {
+            return probe_system_nodes_with_inherited_git_config(root.into());
+        }
+
+        fn git(repository: &Path, arguments: &[&str]) -> String {
+            let output = std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(repository)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {arguments:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("app-data");
+
+        // Only the probe process should inherit conflicting Git settings.
+        let hostile_global = directory.path().join("hostile.gitconfig");
+        fs::write(&hostile_global, "[credential]\n\thelper = store\n").unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", TEST, "--nocapture"])
+            .env(PROBE_ROOT, &root)
+            .env("GIT_CONFIG_GLOBAL", &hostile_global)
+            .env("GIT_CONFIG_COUNT", "2")
+            .env("GIT_CONFIG_KEY_0", "url.http://127.0.0.1:9/.insteadOf")
+            .env("GIT_CONFIG_VALUE_0", TEST_REPOSITORY)
+            .env("GIT_CONFIG_KEY_1", "credential.helper")
+            .env("GIT_CONFIG_VALUE_1", "store")
+            .env("GIT_DIR", directory.path().join("missing.git"))
+            .env("GIT_WORK_TREE", directory.path())
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "node probes with inherited Git config failed"
+        );
+
+        let core = AppCore::new(root.clone()).unwrap();
+        let probed_nodes = core.node_entries().unwrap();
         core.add_route("openai/codex").unwrap();
         assert_eq!(
             core.set_acceleration(true, false).unwrap_err(),
@@ -4748,7 +4749,7 @@ pub(crate) mod tests {
             .current_node_id
             .clone()
             .expect("live integration requires at least one usable system node");
-        let node = owner_result
+        let node = probed_nodes
             .iter()
             .find(|node| {
                 node.node.id == node_id

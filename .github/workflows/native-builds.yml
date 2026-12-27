@@ -12,6 +12,7 @@ on:
       - "scripts/open-gitboost.command"
       - "src/**"
       - "src-tauri/**"
+      - "rust-toolchain.toml"
       - "package*.json"
       - "vite.config.ts"
       - "tsconfig*.json"

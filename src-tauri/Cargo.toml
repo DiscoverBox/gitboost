@@ -3,7 +3,7 @@ name = "gitboost"
 version = "0.1.0"
 description = "A local GitHub HTTPS read accelerator for macOS and Windows"
 authors = ["GitBoost"]
-edition = "2021"
+edition = "2024"
 
 [lib]
 name = "gitboost_lib"

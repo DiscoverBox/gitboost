@@ -19,7 +19,7 @@ export async function preparePayload(blaRoot, outputDirectory) {
   const probe = path.join(outputDirectory, process.platform === "win32" ? "probe.exe" : "probe");
   const probeSource = path.join(outputDirectory, "probe.rs");
   writeFileSync(probeSource, "fn main() {}\n");
-  execFileSync("rustc", ["--edition=2021", "-O", probeSource, "-o", probe]);
+  execFileSync("rustc", ["--edition=2024", "-O", probeSource, "-o", probe]);
 
   const { protectNativeBinary } = await import(pathToFileURL(
     path.resolve(blaRoot, "dist/shields/formats/native.js"),
@@ -36,8 +36,8 @@ export async function preparePayload(blaRoot, outputDirectory) {
   writeFileSync(path.join(outputDirectory, "payload.bin"), payload);
   if (process.platform === "win32") {
     const source = path.join(outputDirectory, "payload.rs");
-    writeFileSync(source, `#![no_std]\n#[used]\n#[no_mangle]\n#[link_section = ".bla"]\npub static GITBOOST_BLA_PAYLOAD: [u8; ${payload.length}] = *include_bytes!(${JSON.stringify(path.resolve(outputDirectory, "payload.bin"))});\n`);
-    execFileSync("rustc", ["--edition=2021", "--crate-type=lib", "--emit=obj", source,
+    writeFileSync(source, `#![no_std]\n#[used]\n#[unsafe(no_mangle)]\n#[unsafe(link_section = ".bla")]\npub static GITBOOST_BLA_PAYLOAD: [u8; ${payload.length}] = *include_bytes!(${JSON.stringify(path.resolve(outputDirectory, "payload.bin"))});\n`);
+    execFileSync("rustc", ["--edition=2024", "--crate-type=lib", "--emit=obj", source,
       "-o", path.join(outputDirectory, "payload.obj")]);
   }
   const metadata = {
