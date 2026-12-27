@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 
-import { assertReleaseTagMatches } from "./version.mjs";
+import { assertReleaseTagMatches, readProjectVersion } from "./version.mjs";
 
 const defaultProjectRoot = fileURLToPath(new URL("../", import.meta.url));
 
@@ -40,10 +40,7 @@ export async function prepareCnbReleaseAssets({
   fetchImpl = fetch,
   logger = console.log,
 } = {}) {
-  const packageJson = JSON.parse(
-    await readFile(path.join(projectRoot, "package.json"), "utf8"),
-  );
-  const releaseTag = tag || `v${packageJson.version}`;
+  const releaseTag = tag || `v${await readProjectVersion(projectRoot)}`;
   const version = await assertReleaseTagMatches(releaseTag, projectRoot);
   const plan = releaseAssetPlan(version);
 

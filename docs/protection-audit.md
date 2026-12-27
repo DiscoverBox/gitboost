@@ -1,5 +1,7 @@
 # 二进制保护对照实测（2026-10-30）
 
+> 本文记录历史版本的实验。文中的构建路径和命令仅适用于当时的提交，当前桌面版请参阅 [README](../README.md)。
+
 本次 macOS 定点逆向任务没有测到 BLA 在去符号之上的额外效果。因此正式构建保留符号剥离，移除 BLA 注入；原实验脚本保留供复现。不能据此声称 BLA 对所有分析工具都无效，也不能把去符号称为代码混淆或虚拟化。
 
 机器可读证据见 [protection-audit.json](protection-audit.json)，定位与反编译脚本见 [AuditRepository.java](../scripts/AuditRepository.java)。

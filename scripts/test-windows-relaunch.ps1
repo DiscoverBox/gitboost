@@ -18,7 +18,7 @@ public static class GitBoostWindow {
     public static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
     public static IntPtr Find(uint owner) {
         IntPtr window = IntPtr.Zero;
-        while ((window = FindWindowEx(IntPtr.Zero, window, "Tauri Window", null)) != IntPtr.Zero) {
+        while ((window = FindWindowEx(IntPtr.Zero, window, null, "GitBoost")) != IntPtr.Zero) {
             uint process;
             GetWindowThreadProcessId(window, out process);
             if (process == owner) return window;
@@ -33,7 +33,8 @@ function Wait-GitBoostWindow([bool]$Visible) {
     do {
         if ($owner.HasExited) { throw "Original process exited with code $($owner.ExitCode)" }
         $window = [GitBoostWindow]::Find($owner.Id)
-        if ($window -ne [IntPtr]::Zero -and [GitBoostWindow]::IsWindowVisible($window) -eq $Visible) {
+        if (($Visible -and [GitBoostWindow]::IsWindowVisible($window)) -or
+            (!$Visible -and $window -eq [IntPtr]::Zero)) {
             Write-Host "Verified window $window on PID $($owner.Id) with visibility $Visible"
             return $window
         }
@@ -58,18 +59,26 @@ $env:GIT_CONFIG_GLOBAL = Join-Path $env:RUNNER_TEMP 'relaunch.gitconfig'
 $env:GIT_CONFIG_NOSYSTEM = '1'
 $owner = Start-Process -FilePath $Executable -ArgumentList '--background' -PassThru -NoNewWindow
 try {
-    $original = Wait-GitBoostWindow $false
+    # Iced creates its first window on demand. Wait for the profile before relaunching.
+    $lock = Join-Path $env:APPDATA 'pro.gitboost.desktop\instance.lock'
+    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    while (!(Test-Path $lock)) {
+        if ($owner.HasExited -or [DateTime]::UtcNow -ge $deadline) { throw 'Background launch failed' }
+        Start-Sleep -Milliseconds 100
+    }
+    $null = Wait-GitBoostWindow $false
     Start-SecondGitBoost $true
-    if ([GitBoostWindow]::IsWindowVisible($original)) { throw 'Background launch raised the window' }
+    Start-Sleep -Milliseconds 500
+    if ([GitBoostWindow]::IsWindowVisible([GitBoostWindow]::Find($owner.Id))) { throw 'Background launch raised the window' }
     Start-SecondGitBoost $false
-    if ((Wait-GitBoostWindow $true) -ne $original) { throw 'Main window was replaced' }
-    # WM_CLOSE should send the existing main window to the tray.
-    if (![GitBoostWindow]::PostMessage($original, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)) {
+    $window = Wait-GitBoostWindow $true
+    # WM_CLOSE destroys the Iced window. The tray process must survive and recreate it.
+    if (![GitBoostWindow]::PostMessage($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)) {
         throw 'Could not close main window'
     }
     $null = Wait-GitBoostWindow $false
     Start-SecondGitBoost $false
-    if ((Wait-GitBoostWindow $true) -ne $original) { throw 'Tray instance was replaced' }
+    $null = Wait-GitBoostWindow $true
     Write-Host "Verified background launch and tray reactivation on PID $($owner.Id)"
 } finally {
     if (!$owner.HasExited) { $owner.Kill(); $owner.WaitForExit() }

@@ -1,0 +1,44 @@
+name: macOS Pinyin input comparison
+on:
+  push:
+    branches: [codex/iced-native-compare-461289c]
+    paths: [.github/workflows/iced-ime.yml, scripts/check-macos-ime.py]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pinyin:
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: gitboost-macos-arm64-${{ hashFiles('Cargo.lock') }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare an installed, isolated Iced application
+        run: |
+          python -m pip install --only-binary=:all: pyobjc-framework-Quartz psutil==7.2.2
+          python scripts/desktop/package.py install
+      - name: Compare Cocoa and Iced with the same keyboard and input source
+        run: python -u scripts/check-macos-ime.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-pinyin
+          path: |
+            pinyin.json
+            Input-*.png
+          retention-days: 7

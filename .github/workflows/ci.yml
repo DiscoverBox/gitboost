@@ -1,5 +1,4 @@
 name: CI
-
 on:
   push:
   pull_request:
@@ -7,46 +6,38 @@ on:
   schedule:
     - cron: "17 2 * * *"
 
+permissions:
+  contents: read
+
 jobs:
   test:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+      GIT_CONFIG_NOSYSTEM: '1'
+      GIT_CONFIG_GLOBAL: ${{ github.workspace }}/test-global.gitconfig
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-      - uses: dtolnay/rust-toolchain@stable
-      - run: npm ci
-      - run: npx playwright install chrome
-      - run: npm run build
-      - run: npm run test:all
-
-  windows-core:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --manifest-path src-tauri/Cargo.toml
+      - run: npm run test:scripts
+      - run: cargo test --locked
       - name: Verify Windows tray relaunch with two real processes
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          cargo build --locked --manifest-path src-tauri/Cargo.toml --bin GitBoost
+          cargo build --locked --bin GitBoost
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ./scripts/test-windows-relaunch.ps1 -Executable ./src-tauri/target/debug/GitBoost.exe
-      - if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-        run: npm run test:integration
-
-  live-integration:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - uses: dtolnay/rust-toolchain@stable
-      - run: npm run test:integration
+          ./scripts/test-windows-relaunch.ps1 -Executable ./target/debug/GitBoost.exe
+      - name: Live integration tests
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: cargo test --locked --lib -- --ignored --nocapture --test-threads=1

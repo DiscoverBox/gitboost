@@ -88,7 +88,7 @@ export async function releaseProject(version, {
 
   log(`[3/5] 更新项目版本为 ${stableVersion}...`);
   await setProjectVersion(stableVersion, projectRoot);
-  runGit(["add", "package.json", "package-lock.json"], projectRoot);
+  runGit(["add", "Cargo.toml", "Cargo.lock"], projectRoot);
   const diffResult = runGit(
     ["diff", "--cached", "--quiet"],
     projectRoot,

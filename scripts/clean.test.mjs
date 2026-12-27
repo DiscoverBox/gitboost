@@ -16,6 +16,9 @@ test("cleans generated files from the script's project root and can run repeated
   const generated = [
     "dist/assets/app.js",
     "target/debug/app",
+    "native/GitBoost",
+    "packages/GitBoost.dmg",
+    "iced-screens/Overview.png",
     "src-tauri/target/release/bundle/app.dmg",
     "test-results/.last-run.json",
     "playwright-report/index.html",
@@ -25,6 +28,9 @@ test("cleans generated files from the script's project root and can run repeated
     "src-tauri/.DS_Store",
   ];
   const preserved = [
+    "src/main.rs",
+    "Cargo.lock",
+    "rust-toolchain.toml",
     "src/main.tsx",
     "src-tauri/src/main.rs",
     "src-tauri/Cargo.lock",

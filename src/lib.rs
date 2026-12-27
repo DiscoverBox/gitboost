@@ -1,0 +1,11 @@
+pub mod core;
+pub mod desktop;
+pub mod downloads;
+pub mod git;
+mod http;
+pub mod importer;
+pub mod mcp;
+pub mod models;
+mod router;
+mod storage;
+pub mod usage;

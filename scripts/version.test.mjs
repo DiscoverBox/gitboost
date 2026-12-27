@@ -25,30 +25,14 @@ test("accepts development versions and requires stable release versions", () => 
 test("updates package metadata and validates the matching release tag", async () => {
   const projectRoot = await mkdtemp(path.join(os.tmpdir(), "gitboost-version-"));
   try {
-    await writeFile(
-      path.join(projectRoot, "package.json"),
-      `${JSON.stringify({ name: "gitboost", version: "0.1.0" }, null, 2)}\n`,
-    );
-    await writeFile(
-      path.join(projectRoot, "package-lock.json"),
-      `${JSON.stringify({
-        name: "gitboost",
-        version: "0.1.0",
-        lockfileVersion: 3,
-        packages: { "": { name: "gitboost", version: "0.1.0" } },
-      }, null, 2)}\n`,
-    );
+    const entry = 'name = "gitboost"\nversion = "0.1.0"\n';
+    await writeFile(path.join(projectRoot, "Cargo.toml"), "[package]\n" + entry);
+    await writeFile(path.join(projectRoot, "Cargo.lock"), "[[package]]\n" + entry);
 
     await setProjectVersion("0.2.0", projectRoot);
-    const packageJson = JSON.parse(
-      await readFile(path.join(projectRoot, "package.json"), "utf8"),
-    );
-    const packageLock = JSON.parse(
-      await readFile(path.join(projectRoot, "package-lock.json"), "utf8"),
-    );
-    assert.equal(packageJson.version, "0.2.0");
-    assert.equal(packageLock.version, "0.2.0");
-    assert.equal(packageLock.packages[""].version, "0.2.0");
+    for (const filename of ["Cargo.toml", "Cargo.lock"]) {
+      assert.match(await readFile(path.join(projectRoot, filename), "utf8"), /version = "0\.2\.0"/);
+    }
     assert.equal(await assertReleaseTagMatches("v0.2.0", projectRoot), "0.2.0");
     await assert.rejects(
       assertReleaseTagMatches("v0.3.0", projectRoot),

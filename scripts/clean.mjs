@@ -6,6 +6,9 @@ const projectRoot = fileURLToPath(new URL("../", import.meta.url));
 const cleanupPaths = [
   "dist",
   "target",
+  "native",
+  "packages",
+  "iced-screens",
   "src-tauri/target",
   "test-results",
   "playwright-report",

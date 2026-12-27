@@ -25,7 +25,7 @@ All maintainers and signing approvers must use multi-factor authentication for G
 
 1. The only trusted source is a version tag in the public `DiscoverBox/gitboost` repository.
 2. The version-controlled [GitHub Actions release workflow](https://github.com/DiscoverBox/gitboost/blob/main/.github/workflows/release.yml) runs tests and builds Windows artifacts from that tagged commit on GitHub-hosted runners.
-3. Product metadata must identify the application as `GitBoost`, and the artifact version must match the release tag and the version in `package.json`.
+3. Product metadata must identify the application as `GitBoost`, and the artifact version must match the release tag and the version in `Cargo.toml`.
 4. If code signing is enabled, only artifacts produced by that workflow may be submitted for signing. Each request must remain traceable to its commit, tag, workflow run, and artifact.
 5. Any signed artifacts must be published on [GitHub Releases](https://github.com/DiscoverBox/gitboost/releases). Signing credentials and private keys must never be committed to the repository.
 

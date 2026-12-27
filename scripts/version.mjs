@@ -39,32 +39,30 @@ export function compareStableVersions(left, right) {
   return 0;
 }
 
+// Only the gitboost package entry may change. Preserve dependency versions and formatting.
+const manifestEntry = /(\[package\]\s+name = "gitboost"\s+version = ")([^"]+)"/;
+const lockEntry = /(\[\[package\]\]\s+name = "gitboost"\s+version = ")([^"]+)"/;
+
 export async function readProjectVersion(projectRoot = defaultProjectRoot) {
-  const packageJson = JSON.parse(
-    await readFile(path.join(projectRoot, "package.json"), "utf8"),
-  );
-  return parseVersion(packageJson.version).value;
+  const text = await readFile(path.join(projectRoot, "Cargo.toml"), "utf8");
+  return parseVersion(manifestEntry.exec(text)?.[2]).value;
 }
 
 export async function setProjectVersion(version, projectRoot = defaultProjectRoot) {
   const normalized = parseVersion(version).value;
-  const packagePath = path.join(projectRoot, "package.json");
-  const lockPath = path.join(projectRoot, "package-lock.json");
-  const [packageJson, packageLock] = await Promise.all([
-    readFile(packagePath, "utf8").then(JSON.parse),
-    readFile(lockPath, "utf8").then(JSON.parse),
+  const manifestPath = path.join(projectRoot, "Cargo.toml");
+  const lockPath = path.join(projectRoot, "Cargo.lock");
+  const [manifest, lock] = await Promise.all([
+    readFile(manifestPath, "utf8"), readFile(lockPath, "utf8"),
   ]);
-
-  packageJson.version = normalized;
-  packageLock.version = normalized;
-  if (!packageLock.packages?.[""]) {
-    throw new Error("package-lock.json 缺少根包信息。");
+  const current = manifestEntry.exec(manifest)?.[2];
+  if (!current || lockEntry.exec(lock)?.[2] !== current) {
+    throw new Error("Cargo.toml 与 Cargo.lock 的 GitBoost 版本缺失或不一致。");
   }
-  packageLock.packages[""].version = normalized;
-
+  const update = (_, prefix) => prefix + normalized + '"';
   await Promise.all([
-    writeFile(packagePath, `${JSON.stringify(packageJson, null, 2)}\n`),
-    writeFile(lockPath, `${JSON.stringify(packageLock, null, 2)}\n`),
+    writeFile(manifestPath, manifest.replace(manifestEntry, update)),
+    writeFile(lockPath, lock.replace(lockEntry, update)),
   ]);
   return normalized;
 }
@@ -77,7 +75,7 @@ export async function assertReleaseTagMatches(tag, projectRoot = defaultProjectR
   const projectVersion = await readProjectVersion(projectRoot);
   if (tagVersion !== projectVersion) {
     throw new Error(
-      `发布版本不一致：tag=${tagVersion}，package.json=${projectVersion}`,
+      `发布版本不一致：tag=${tagVersion}，Cargo.toml=${projectVersion}`,
     );
   }
   return tagVersion;
