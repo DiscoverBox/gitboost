@@ -449,7 +449,26 @@ impl App {
 
     fn show(&mut self) -> Task<Message> {
         if let Some(id) = self.window {
-            return window::minimize(id, false).chain(window::gain_focus(id));
+            let restore = window::minimize(id, false).chain(window::gain_focus(id));
+            // winit skips focus while a window is hidden or still animating
+            // out of the Dock. Activate the app independently of that state.
+            #[cfg(target_os = "macos")]
+            let restore = window::run(id, |_| {
+                let main = objc2::MainThreadMarker::new().expect("AppKit window thread");
+                let app = objc2_app_kit::NSApp(main);
+                if app.isHidden() {
+                    app.unhide(None);
+                }
+                if objc2::available!(macos = 14.0) {
+                    app.activate();
+                } else {
+                    #[allow(deprecated)]
+                    app.activateIgnoringOtherApps(true);
+                }
+            })
+            .discard()
+            .chain(restore);
+            return restore;
         }
         #[cfg(windows)]
         let (size, position) = initial_window();
