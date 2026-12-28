@@ -1297,6 +1297,7 @@ dependencies = [
  "chrono",
  "dirs 6.0.0",
  "embed-resource",
+ "gitboost-core",
  "iced",
  "iced_runtime",
  "image",
@@ -1321,6 +1322,14 @@ dependencies = [
  "wait-timeout",
  "windows-sys 0.60.2",
  "winreg 0.10.1",
+]
+
+[[package]]
+name = "gitboost-core"
+version = "1.0.0"
+dependencies = [
+ "libloading 0.8.9",
+ "url",
 ]
 
 [[package]]

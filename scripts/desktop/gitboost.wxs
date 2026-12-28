@@ -18,6 +18,11 @@
                         WorkingDirectory="INSTALLDIR" Advertise="yes" Icon="GitBoost.ico"/>
             </File>
           </Component>
+          <?ifdef ProtectedCore ?>
+          <Component Id="ProtectedCoreDll" Guid="*" Win64="yes">
+            <File Id="CoreDll" Source="native\gitboost_core.dll" KeyPath="yes"/>
+          </Component>
+          <?endif ?>
           <Directory Id="CliDir" Name="bin">
             <Component Id="ExplicitEntry" Guid="*" Win64="yes">
               <File Id="CliExe" Name="gitboost.exe" Source="native\gitboost-cli.exe" KeyPath="yes"/>
@@ -39,6 +44,9 @@
     </Directory>
     <Feature Id="Complete" Title="GitBoost" Level="1">
       <ComponentRef Id="DesktopApp"/>
+      <?ifdef ProtectedCore ?>
+      <ComponentRef Id="ProtectedCoreDll"/>
+      <?endif ?>
       <ComponentRef Id="ExplicitEntry"/>
       <ComponentRef Id="GitEntry"/>
       <ComponentRef Id="DesktopLicense"/>

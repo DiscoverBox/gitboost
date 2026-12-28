@@ -3,6 +3,10 @@ on:
   workflow_call:
   workflow_dispatch:
     inputs:
+      protected_core:
+        type: boolean
+        description: Use the pinned VMProtect libraries
+        default: false
       soak:
         type: boolean
         description: Check tray and memory for two hours
@@ -20,6 +24,8 @@ on:
       - "scripts/desktop/**"
       - "scripts/open-gitboost.command"
       - "src/**"
+      - "crates/gitboost-core/**"
+      - "protected/manifest.json"
       - "tests/**"
       - "icons/**"
       - "build.rs"
@@ -47,6 +53,7 @@ jobs:
     timeout-minutes: ${{ inputs.soak && 210 || 85 }}
     env:
       MACOSX_DEPLOYMENT_TARGET: '12.0'
+      PROTECTED_CORE: ${{ inputs.protected_core || (github.event_name != 'workflow_dispatch' && vars.GITBOOST_PROTECTED_CORE == 'true') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -84,8 +91,11 @@ jobs:
             choco install wixtoolset --version=3.14.1 -y --no-progress
             "WIX=${env:ProgramFiles(x86)}\WiX Toolset v3.14" >> $env:GITHUB_ENV
           }
+      - name: Fetch and verify the pinned core
+        if: env.PROTECTED_CORE == 'true'
+        run: python scripts/desktop/protected_core.py fetch ${{ matrix.target }}
       - name: Build and verify a native installation
-        run: python -u scripts/desktop/package.py install
+        run: python -u scripts/desktop/package.py install ${{ env.PROTECTED_CORE == 'true' && '--protected-core' || '' }}
       - name: Check installed release binary
         shell: bash
         run: |
@@ -96,8 +106,13 @@ jobs:
           GITBOOST_SCREENSHOTS: ${{ github.workspace }}/iced-screens
           GIT_CONFIG_GLOBAL: ${{ github.workspace }}/native/test.gitconfig
           GIT_CONFIG_NOSYSTEM: '1'
+        shell: bash
         run: |
-          cargo test --release --locked --target ${{ matrix.target }}
+          if [ "$PROTECTED_CORE" = "true" ]; then
+            python scripts/desktop/protected_core.py test ${{ matrix.target }}
+          else
+            cargo test --release --locked --target ${{ matrix.target }}
+          fi
           python -m unittest discover -s scripts/desktop
       - name: Check first activation, delayed health checks and normal exit
         if: inputs.live

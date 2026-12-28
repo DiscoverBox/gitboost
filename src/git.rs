@@ -363,13 +363,12 @@ pub fn choose_node<'a>(nodes: &'a [(NodeDefinition, HealthSummary)]) -> Option<&
 }
 
 pub fn health_score(health: &HealthSummary) -> u64 {
-    let failure_penalty = u64::from(health.consecutive_failures) * 100_000;
-    let success_rate_penalty = if health.attempt_count == 0 {
-        100_000
-    } else {
-        100_000 - (u64::from(health.success_count) * 100_000 / u64::from(health.attempt_count))
-    };
-    failure_penalty + success_rate_penalty + health.median_latency_ms.unwrap_or(u64::MAX / 4)
+    gitboost_core::health_score(
+        health.consecutive_failures,
+        health.attempt_count,
+        health.success_count,
+        health.median_latency_ms,
+    )
 }
 
 pub fn build_config(

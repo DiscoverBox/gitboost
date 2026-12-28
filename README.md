@@ -160,6 +160,34 @@ cargo build --locked --release
 
 [Native builds](.github/workflows/native-builds.yml) 在临时 Windows 和 macOS 桌面实测安装、托盘、登录项注册和执行、文件选择器、十次开关窗口、卸载及配置保留。手动触发时可选 `live` 验证真实仓库读取、中文输入和异常恢复，或选 `soak` 进行两小时常驻测试。登录项测试不包含系统重启。macOS 的[拼音专项对照](.github/workflows/iced-ime.yml)还会与原生文本框比较。
 
+### 可选的 VMProtect 动态库构建
+
+默认构建直接编译 [gitboost-core](crates/gitboost-core/src/logic.rs) 中的仓库地址规范化、代理前缀规范化和健康评分。`protected-core` 构建从同一份源码生成的动态库调用这三项功能，主程序不编入备用实现。VMProtect Ultimate 3.12 选中三个业务入口及 ABI 版本入口进行虚拟化。界面、Git 调用、网络请求、第三方依赖和编译器生成的辅助代码不保证被虚拟化。源码仍公开。
+
+**本地制作**　Apple Silicon Mac 需要 Xcode、Parallels 和已登录的 Windows 11 虚拟机，虚拟机中按默认路径安装 Ultimate。制作 Windows 库还需 Rust 的 `x86_64-pc-windows-msvc` 目标、cargo-xwin、LLVM 和 lld-link。首次使用 cargo-xwin 会下载 Windows SDK 和 MSVC 运行库。以下命令只生成本地文件。
+
+```bash
+cargo test --locked -p gitboost-core --features ffi
+python3 scripts/desktop/protected_core.py produce aarch64-apple-darwin
+export PATH="/opt/homebrew/opt/llvm/bin:$(rustc --print sysroot)/lib/rustlib/aarch64-apple-darwin/bin/gcc-ld:$PATH"
+python3 scripts/desktop/protected_core.py produce x86_64-pc-windows-msvc
+```
+
+两次命令分别打印文件路径、最终文件 SHA-256 和源码摘要。每次保护可能得到不同字节。更新 [manifest.json](protected/manifest.json) 的两个文件摘要、源码摘要和唯一的 `core-v*` 标签。变更核心逻辑、FFI 或相关依赖时重做两份库。变更 ABI 时同步升级导出版本、加载器和构建检查。只改界面或调用端时可以继续使用已锁定的库。
+
+**本机验证与打包**　将对应平台的库放到 `target/protected-core/`。在目标系统上执行以下命令，Windows 将目标换为 `x86_64-pc-windows-msvc` 并使用 x64 Python。已有附件时可先执行 `python3 scripts/desktop/protected_core.py fetch aarch64-apple-darwin` 下载 Mac 库。
+
+```bash
+python3 scripts/desktop/protected_core.py test aarch64-apple-darwin
+python3 scripts/desktop/package.py build --protected-core
+```
+
+macOS 把 `libgitboost_core.dylib` 放在应用的 `Contents/Frameworks/`，Windows 的 NSIS、MSI 把 `gitboost_core.dll` 放在安装根目录。两个命令行入口与桌面端共用一份库。单独复制可执行文件会导致依赖核心库的操作失败。构建时检查 SHA-256、平台、保护区段、导出和 ABI。运行时按安装位置加载并检查 ABI 和接口，普通 Git 透传无需加载库。macOS 使用临时签名。文件摘要无法替代发布者签名。
+
+**GitHub Actions**　经维护者确认分发许可和[签名策略](CODE_SIGNING_POLICY.md)后，在本仓库创建与清单标签一致的预发布版本，仅附上 `target/protected-core/` 中的两个成品库。不要上传 `target/vmprotect/`、许可证、日志或未保护的中间文件。`core-v*` 不会触发应用的 `v*` 发布工作流。
+
+在 Native builds 手动勾选 `protected_core` 验证两个平台。将仓库变量 `GITBOOST_PROTECTED_CORE` 设为 `true` 后，自动原生构建和应用版本发布也使用锁定的库。手动构建以勾选项为准。缺失附件或校验失败会终止保护版构建。常规 CI 和未启用该变量的自动构建继续走源码路径。GitHub 无需安装 VMProtect 或接触授权信息。
+
 ### Release 二进制检查
 
 macOS 和 Windows 的 release profile 均设置 `strip = "symbols"`；Windows MSVC 的 release 可执行文件额外传入 `/DEBUG:NONE`，避免链接器继续生成 PDB 引用。自动构建会检查实际二进制：macOS 仅保留必要的 Mach-O header 符号，Windows 不得携带 COFF 符号表或 CodeView/PDB 引用。运行必需的动态导入和 Windows 链接器元数据仍会保留。去符号只能减少元数据暴露，不会混淆业务代码、隐藏内嵌密钥或阻止反编译。

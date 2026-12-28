@@ -1,0 +1,9 @@
+{
+  "tag": "core-v1.0.0-1",
+  "abi": 1,
+  "source_sha256": "649acbedb4a04dfd1fe0fcb3fabb65baed3092b9dc1d2a30500aff527a1fdece",
+  "sha256": {
+    "gitboost_core.dll": "d74e0bcc89ceea182608027bcd24245bd12aa3e767d545274fbe4f7f367677cc",
+    "libgitboost_core.dylib": "10dce2fe195f916bd8cb2492dfb61db24d7b8051896d2f5732a0a62567f6471b"
+  }
+}

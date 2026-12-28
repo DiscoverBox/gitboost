@@ -17,6 +17,7 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = ROOT / 'packages'
 WIN = sys.platform == 'win32'
+PROTECTED = False
 APP = 'GitBoost.app'
 BINARY = 'GitBoost'
 CLI = 'gitboost-cli'
@@ -75,7 +76,7 @@ def compare_mac_apps(source, other):
 
 def compare_windows_install(target):
     for filename in WIN_BINARIES:
-        native = 'GitBoost.exe' if filename == WIN_BINARIES[0] else 'gitboost-cli.exe'
+        native = 'gitboost-cli.exe' if '/' in filename else filename
         assert filecmp.cmp(target / filename, ROOT / 'native' / native, shallow=False), filename
 
 
@@ -92,6 +93,9 @@ def build_mac(version):
         resources.mkdir(parents=True)
         (contents / 'MacOS').mkdir()
         (contents / 'Helpers').mkdir()
+        if PROTECTED:
+            (contents / 'Frameworks').mkdir()
+            shutil.copy2(ROOT / 'native/libgitboost_core.dylib', contents / 'Frameworks')
         helper = contents / 'Helpers' / CLI
         shutil.copy2(ROOT / 'native' / CLI, helper)
         run('codesign', '--force', '--sign', '-', helper)
@@ -150,12 +154,13 @@ def build_windows(version):
     tools = Path(os.environ['ProgramFiles(x86)'])
     nsis = shutil.which('makensis') or tools / 'NSIS/makensis.exe'
     wix = Path(os.environ.get('WIX', tools / 'WiX Toolset v3.14')) / 'bin'
-    run(nsis, f'/DVERSION={version}', ROOT / 'scripts/desktop/gitboost.nsi')
+    run(nsis, f'/DVERSION={version}', *(['/DPROTECTED_CORE'] if PROTECTED else []),
+        ROOT / 'scripts/desktop/gitboost.nsi')
     msi = OUTPUT / f'GitBoost_{version}_x64_en-US.msi'
     with tempfile.TemporaryDirectory() as tmp:
         obj = Path(tmp) / 'GitBoost.wixobj'
         run(shutil.which('candle') or wix / 'candle.exe', '-arch', 'x64', f'-dVersion={version}',
-            '-out', obj, ROOT / 'scripts/desktop/gitboost.wxs')
+            *(['-dProtectedCore=1'] if PROTECTED else []), '-out', obj, ROOT / 'scripts/desktop/gitboost.wxs')
         run(shutil.which('light') or wix / 'light.exe', '-spdb', '-out', msi, obj)
         extracted = Path(tmp) / 'extracted'
         run('msiexec', '/a', msi, '/qn', f'TARGETDIR={extracted}')
@@ -170,9 +175,17 @@ def build():
     os.chdir(ROOT)
     target = 'x86_64-pc-windows-msvc' if WIN else 'aarch64-apple-darwin'
     os.environ.setdefault('MACOSX_DEPLOYMENT_TARGET', '12.0')
-    run('cargo', 'build', '--locked', '--release', '--target', target, '--bins')
+    features = []
+    if PROTECTED:
+        import protected_core
+        library = protected_core.prepare(target)
+        features = ['--features', 'protected-core']
+    run('cargo', 'build', '--locked', '--release', '--target', target, '--bins', *features)
     native = ROOT / 'native'
     native.mkdir(exist_ok=True)
+    if PROTECTED:
+        shutil.copy2(library, native)
+        shutil.copy2(library, ROOT / 'target' / target / 'release')
     for name in (BINARY, CLI):
         filename = name + ('.exe' if WIN else '')
         shutil.copy2(ROOT / 'target' / target / 'release' / filename, native / filename)
@@ -300,6 +313,11 @@ def uninstall(exe):
 
 
 if __name__ == '__main__':
+    if sys.argv[1:] in (['build', '--protected-core'], ['install', '--protected-core']):
+        sys.argv.pop()
+        PROTECTED = True
+        MAC_BINARIES += ('Contents/Frameworks/libgitboost_core.dylib',)
+        WIN_BINARIES += ('gitboost_core.dll',)
     if sys.argv[1:] == ['build']:
         print(build())
         sys.exit(0)

@@ -37,6 +37,7 @@ jobs:
           # Surface failing TAP assertions in the GitHub checks summary.
           npm run test:scripts 2>&1 | sed -E '/^not ok /,/^  \.\.\./{ /^not ok |^  (location|error|actual|expected|code): |^    [^ ]/s/^/::error::/; }'
       - run: cargo test --locked
+      - run: cargo test --locked -p gitboost-core --features ffi
       - name: Verify Windows tray relaunch with two real processes
         if: runner.os == 'Windows'
         shell: pwsh

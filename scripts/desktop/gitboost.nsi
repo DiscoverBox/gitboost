@@ -17,6 +17,11 @@ UninstPage instfiles
 Section
   SetOutPath "$INSTDIR"
   File "..\..\native\GitBoost.exe"
+  !ifdef PROTECTED_CORE
+    File "..\..\native\gitboost_core.dll"
+  !else
+    Delete "$INSTDIR\gitboost_core.dll"
+  !endif
   File "..\..\LICENSE"
   File "..\..\NOTICE"
   SetOutPath "$INSTDIR\bin"
@@ -33,15 +38,28 @@ Section
 SectionEnd
 
 Section "Uninstall"
-  ExecWait '"$INSTDIR\GitBoost.exe" --remove-entries' $0
-  StrCmp $0 0 +3
-    MessageBox MB_OK "Exit GitBoost and restore Git configuration before uninstalling." /SD IDOK
-    Abort
   ClearErrors
-  Delete "$INSTDIR\GitBoost.exe"
-  IfErrors 0 +3
-    MessageBox MB_OK "Exit GitBoost from the tray before uninstalling." /SD IDOK
+  ExecWait '"$INSTDIR\GitBoost.exe" --remove-entries' $0
+  IfErrors cleanup_failed
+  StrCmp $0 0 cleanup_done
+  cleanup_failed:
+    MessageBox MB_OK "Exit GitBoost and restore Git configuration before uninstalling." /SD IDOK
+    SetErrorLevel 3
     Abort
+  cleanup_done:
+  ; Windows can briefly hold the image after the cleanup process exits.
+  StrCpy $1 10
+  retry_delete:
+    ClearErrors
+    Delete "$INSTDIR\GitBoost.exe"
+    IfErrors 0 deleted
+    Sleep 200
+    IntOp $1 $1 - 1
+    StrCmp $1 0 0 retry_delete
+    MessageBox MB_OK "Exit GitBoost from the tray before uninstalling." /SD IDOK
+    SetErrorLevel 4
+    Abort
+  deleted:
   ; Leave entries belonging to a different copy and both profiles untouched.
   ReadRegStr $0 HKCU "${RUN}" "GitBoost"
   StrCmp $0 '"$INSTDIR\GitBoost.exe" --background' 0 +2
@@ -55,6 +73,7 @@ Section "Uninstall"
   Delete "$INSTDIR\bin\gitboost.exe"
   RMDir "$INSTDIR\wrapper"
   RMDir "$INSTDIR\bin"
+  Delete "$INSTDIR\gitboost_core.dll"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\NOTICE"
   Delete "$INSTDIR\Uninstall.exe"

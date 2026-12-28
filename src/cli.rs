@@ -36,6 +36,12 @@ fn run() -> Result<i32, String> {
         .is_none()
         .then(|| parse(&args))
         .flatten();
+    // parse() intentionally treats invalid clone syntax as passthrough. Surface
+    // loader failures separately without loading the core for other commands.
+    #[cfg(feature = "protected-core")]
+    if let Some(error) = gitboost_core::load_error() {
+        return Err(error);
+    }
     let git = real_git()?;
     let pass = || {
         let mut cmd = Command::new(&git);

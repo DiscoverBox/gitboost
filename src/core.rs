@@ -145,6 +145,9 @@ impl AppCore {
     }
 
     pub fn open(root: PathBuf) -> Result<Option<Self>, String> {
+        // A missing library must not make valid node files look corrupt.
+        #[cfg(feature = "protected-core")]
+        gitboost_core::ensure_loaded()?;
         let paths = AppPaths {
             settings: root.join("settings.json"),
             nodes: root.join("nodes.json"),

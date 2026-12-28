@@ -18,7 +18,16 @@ path = "src/main.rs"
 [profile.release]
 strip = "symbols"
 
+[workspace]
+members = ["crates/gitboost-core"]
+default-members = ["."]
+exclude = ["scripts/obfuscate"]
+
+[features]
+protected-core = ["gitboost-core/dynamic"]
+
 [dependencies]
+gitboost-core = { path = "crates/gitboost-core" }
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "tokio", "x11", "wayland", "image-without-codecs", "advanced-shaping"] }
 image = { version = "0.25", default-features = false, features = ["png", "webp"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "sync", "macros"] }
