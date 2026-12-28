@@ -104,13 +104,14 @@ class Vmprotect(unittest.TestCase):
                 vmp.run_vm(share)
             run.assert_called_once()
 
-    def test_virtualization_uses_full_mach_o_addresses(self):
+    def test_ultra_uses_full_mach_o_addresses(self):
         script = vmp.selection_script([0x100010000, 0x100010040], 'confirmed')
         self.assertIn('4295032832,', script)
         self.assertIn('4295032896', script)
         self.assertIn('local functions = core:outputArchitecture():functions()', script)
         self.assertNotIn('inputArchitecture()', script)
-        self.assertIn('functions:addByAddress(address, CompilationType.Virtualization', script)
+        self.assertIn('functions:addByAddress(address, CompilationType.Ultra, true)', script)
+        self.assertIn('assert(f:compilationType() == CompilationType.Ultra,', script)
         self.assertIn('assert(next(expected) == nil', script)
 
     def test_rejects_double_protection_missing_payload_and_truncation(self):
@@ -142,6 +143,12 @@ class Vmprotect(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'confirmation'):
                 vmp.verify(job, name)
             (folder / 'compile.stdout').write_text(marker)
+            self.assertEqual(vmp.verify(job, name), image(True))
+            previous = vmp.selection_script(addresses, marker).replace('Ultra', 'Virtualization')
+            (folder / 'verify.lua').write_text(previous)
+            with self.assertRaisesRegex(ValueError, 'selection changed'):
+                vmp.verify(job, name)
+            (folder / 'verify.lua').write_text(vmp.selection_script(addresses, marker))
             (folder / 'output').write_bytes(image(True) + b'changed')
             with self.assertRaisesRegex(ValueError, 'hash mismatch'):
                 vmp.verify(job, name)

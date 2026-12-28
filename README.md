@@ -162,7 +162,7 @@ cargo build --locked --release
 
 ### 默认使用 VMProtect 动态库
 
-Windows x64 和 Apple Silicon Mac 上，开发、构建、测试和打包默认启用 `protected-core`。仓库地址规范化、代理前缀规范化和健康评分通过 [gitboost-core](crates/gitboost-core/src/logic.rs) 对应的动态库调用，主程序不编入备用实现。VMProtect Ultimate 3.12 选中三个业务入口及 ABI 版本入口进行虚拟化。界面、Git 调用、网络请求、第三方依赖和编译器生成的辅助代码不保证被虚拟化。源码仍公开。
+Windows x64 和 Apple Silicon Mac 上，开发、构建、测试和打包默认启用 `protected-core`。仓库地址规范化、代理前缀规范化和健康评分通过 [gitboost-core](crates/gitboost-core/src/logic.rs) 对应的动态库调用，主程序不编入备用实现。VMProtect Ultimate 3.12 对三个业务入口及 ABI 版本入口使用 Ultra 模式（变异和虚拟化）。构建脚本检查四个入口的保护模式，任一不符即终止构建。界面、Git 调用、网络请求、第三方依赖和编译器生成的辅助代码不保证被虚拟化。源码仍公开。
 
 **本地制作**　Apple Silicon Mac 需要 Xcode、Parallels 和已登录的 Windows 11 虚拟机，虚拟机中按默认路径安装 Ultimate。制作 Windows 库还需 Rust 的 `x86_64-pc-windows-msvc` 目标、cargo-xwin、LLVM 和 lld-link。首次使用 cargo-xwin 会下载 Windows SDK 和 MSVC 运行库。以下命令只生成本地文件。
 
@@ -192,7 +192,7 @@ macOS 把 `libgitboost_core.dylib` 放在应用的 `Contents/Frameworks/`，Wind
 
 ### Release 二进制检查
 
-普通版和保护版的 Release 构建都使用 `obfstr` 处理 3 个节点目录地址、默认代理地址、测速仓库地址、7 条目录提示和 16 条地址校验提示。保护版先编译核心库，再对原有四个入口执行 VMProtect 虚拟化。地址校验入口负责选择规则和返回错误，逐字符扫描由独立的原生函数执行。默认开发构建保留原文。程序运行时会还原字符串，源码和本地缓存仍可读取，不能用这种方式保管密钥。
+普通版和保护版的 Release 构建都使用 `obfstr` 处理 3 个节点目录地址、默认代理地址、测速仓库地址、7 条目录提示和 16 条地址校验提示。保护版先编译核心库，再对四个入口应用 VMProtect Ultra。地址校验入口负责选择规则和返回错误，逐字符扫描由独立的原生函数执行。以源码方式开发时保留原文。程序运行时会还原字符串，源码和本地缓存仍可读取，不能用这种方式保管密钥。
 
 打包脚本检查桌面端、CLI 和所用的核心库。制作核心库时还会在虚拟化前后分别检查。发现[检查清单](scripts/desktop/package.py)中的完整 UTF-8 或 UTF-16LE 明文会终止构建。调整受保护的地址或提示时，请同步更新 `RELEASE_STRINGS`，并运行 `python3 -m unittest discover -s scripts/desktop -p test_protected_core.py`。
 

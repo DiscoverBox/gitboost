@@ -170,7 +170,7 @@ function OnBeforeCompilation()
   local functions = core:outputArchitecture():functions()
   for _, address in ipairs(targets) do
     assert(address >= {4294967296 if min(addresses) >= 4294967296 else 1}, 'Truncated address')
-    local f = functions:addByAddress(address, CompilationType.Virtualization, true)
+    local f = functions:addByAddress(address, CompilationType.Ultra, true)
     assert(f, 'Cannot select ' .. tostring(address))
   end
   local expected = {{}}
@@ -182,7 +182,7 @@ function OnBeforeCompilation()
       local addr = tonumber(value)
       if not expected[addr] then addr = tonumber(value, 16) end
       assert(expected[addr], 'Unexpected or duplicate address ' .. tostring(f:address()))
-      assert(f:compilationType() == CompilationType.Virtualization, 'Expected Virtualization')
+      assert(f:compilationType() == CompilationType.Ultra, 'Expected Ultra')
       expected[addr] = nil
     end
   end
@@ -203,7 +203,7 @@ def verify(job, name, inspect=check_image):
     if (folder / 'verify.lua').read_text() != selection_script(addresses, marker):
         raise ValueError(f'{name}: VMProtect selection changed')
     if marker.encode() not in (folder / 'compile.stdout').read_bytes():
-        raise ValueError(f'{name}: missing confirmation of full Virtualization selection')
+        raise ValueError(f'{name}: missing confirmation of full Ultra selection')
     data = (folder / 'output').read_bytes()
     result = hashlib.sha256(data).hexdigest()
     if digest == result or result != (folder / 'output.sha256').read_text().strip().lower():
