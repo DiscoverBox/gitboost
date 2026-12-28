@@ -192,7 +192,9 @@ macOS 把 `libgitboost_core.dylib` 放在应用的 `Contents/Frameworks/`，Wind
 
 ### Release 二进制检查
 
-macOS 和 Windows 的 release profile 均设置 `strip = "symbols"`；Windows MSVC 的 release 可执行文件额外传入 `/DEBUG:NONE`，避免链接器继续生成 PDB 引用。自动构建会检查实际二进制：macOS 仅保留必要的 Mach-O header 符号，Windows 不得携带 COFF 符号表或 CodeView/PDB 引用。运行必需的动态导入和 Windows 链接器元数据仍会保留。去符号只能减少元数据暴露，不会混淆业务代码、隐藏内嵌密钥或阻止反编译。
+macOS 和 Windows 的 Release 构建启用 Thin LTO，每个 crate 使用一个代码生成单元。`trim-paths = "object"` 清理编译产物中的本机源码路径，保留本地编译诊断路径。`strip = "symbols"` 剥离符号，Windows MSVC 额外传入 `/DEBUG:NONE`，避免链接器生成 PDB 引用。
+
+自动构建检查安装后的桌面端和命令行程序。发现当前工作区、常见用户目录或 Cargo 依赖缓存的路径前缀时，检查失败。相对源码路径和 Rust 标准库的虚拟路径可以保留。macOS 仅保留必要的 Mach-O header 符号，Windows 不得携带 COFF 符号表或 CodeView/PDB 引用。这些构建选项不会混淆业务代码或隐藏内嵌密钥。
 
 工作流生成的安装包位于 `GitBoost-macos-arm64` 和 `GitBoost-windows-x64`，二进制检查报告、界面截图及桌面测试记录位于 `checks-*`，保留 7 天。发布工作流仅在两个平台都验证通过后创建发布草稿。
 

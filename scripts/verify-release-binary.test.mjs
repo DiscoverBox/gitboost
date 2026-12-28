@@ -15,7 +15,7 @@ test("rejects unsupported and truncated release binaries", () => {
   assert.throws(() => inspectReleaseBinary(bytes), /PE header 越界/);
 });
 
-test("accepts PE linker metadata but rejects CodeView symbols and invalid directory bounds", () => {
+function peFixture() {
   const bytes = Buffer.alloc(1024);
   bytes.write("MZ");
   bytes.writeUInt32LE(64, 60);
@@ -31,6 +31,32 @@ test("accepts PE linker metadata but rejects CodeView symbols and invalid direct
   bytes.writeUInt32LE(0x1000, 328 + 12);
   bytes.writeUInt32LE(512, 328 + 16);
   bytes.writeUInt32LE(512, 328 + 20);
+  bytes.writeUInt32LE(12, 512 + 12);
+  return bytes;
+}
+
+test("rejects local build paths without printing the username or blocking relative source paths", () => {
+  const bytes = peFixture();
+  bytes.write("src/core.rs\0url-2.5.9/src/lib.rs\0/rustc/hash/library/core/src/lib.rs", 640);
+  assert.equal(inspectReleaseBinary(bytes).buildPaths, false);
+  for (const source of [
+    "/Users/private-name/project/src/main.rs",
+    "/home/private-name/project/src/main.rs",
+    "C:\\Users\\private-name\\project\\src\\main.rs",
+    "D:\\cache\\registry\\src\\index\\url\\src\\lib.rs",
+    "/opt/cargo/git/checkouts/example/src/lib.rs",
+    path.resolve(import.meta.dirname, "../src/main.rs"),
+  ]) {
+    for (const encoding of ["utf8", "utf16le"]) {
+      const leaked = Buffer.concat([bytes, Buffer.from(source, encoding)]);
+      assert.throws(() => inspectReleaseBinary(leaked),
+        (error) => error.message.includes("编译路径") && !error.message.includes("private-name"));
+    }
+  }
+});
+
+test("accepts PE linker metadata but rejects CodeView symbols and invalid directory bounds", () => {
+  const bytes = peFixture();
   for (const type of [12, 13, 16, 20]) {
     bytes.writeUInt32LE(type, 512 + 12);
     assert.deepEqual(inspectReleaseBinary(bytes).debugTypes, [type]);
@@ -56,7 +82,10 @@ test("checks actual native Rust executables and detects disabled stripping and B
     execFileSync("rustc", ["--edition=2024", "-O", "-C", `strip=${strip}`, source, "-o", executable, ...link, ...extra]);
     return readFileSync(executable);
   };
-  assert.equal(inspectReleaseBinary(compile("symbols")).stripped, true);
+  const stripped = compile("symbols");
+  assert.equal(inspectReleaseBinary(stripped).stripped, true);
+  assert.throws(() => inspectReleaseBinary(Buffer.concat([stripped, Buffer.from("/Users/runner/src/main.rs")])),
+    /编译路径/);
   assert.match(execFileSync(executable, { encoding: "utf8" }), /release fixture OK/);
   // Request debug info to test rejection on both native toolchains.
   assert.throws(() => inspectReleaseBinary(compile("none", ["-g"])), /未剥离|调试|debug directory/);
