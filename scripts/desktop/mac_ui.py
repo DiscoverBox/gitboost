@@ -128,29 +128,18 @@ def click(pid, x, y):
 
 
 def scroll_settings(pid):
-    # A floating window can intercept the wheel even when GitBoost is the
-    # frontmost layer-zero window. Hover over an exposed part of the pane.
+    # The old upper-left target can receive CursorLeft instead of a wheel
+    # event after the desktop checks. Hover inside the settings pane without
+    # clicking a control. The caller verifies that the node links appear.
+    if not foreground(pid):
+        raise RuntimeError('settings window is not in the foreground')
     b = visible(pid)[0]
-    stack = q.CGWindowListCopyWindowInfo(q.kCGWindowListOptionOnScreenOnly, q.kCGNullWindowID)
-
-    def exposed(px, py):
-        for w in stack:
-            r = w['kCGWindowBounds']
-            if (w.get('kCGWindowAlpha', 1) > 0
-                    and r['X'] <= px < r['X'] + r['Width'] and r['Y'] <= py < r['Y'] + r['Height']):
-                return w['kCGWindowOwnerPID'] == pid and main_window(w['kCGWindowLayer'], r)
-        return False
-
-    for x, y in ((.6, .57), (.7, .75), (.4, .3)):
-        point = (b['X'] + round(b['Width'] * x), b['Y'] + round(b['Height'] * y))
-        if exposed(*point):
-            break
-    else:
-        raise RuntimeError('settings pane is obstructed')
+    point = (b['X'] + round(b['Width'] * .6), b['Y'] + round(b['Height'] * .57))
     q.CGEventPost(q.kCGHIDEventTap, q.CGEventCreateMouseEvent(None, q.kCGEventMouseMoved, point, 0))
     time.sleep(.4)
     for _ in range(5):
         event = q.CGEventCreateScrollWheelEvent(None, q.kCGScrollEventUnitPixel, 1, -150)
+        q.CGEventSetFlags(event, 0)
         q.CGEventSetLocation(event, point)
         q.CGEventPost(q.kCGHIDEventTap, event)
         time.sleep(.12)

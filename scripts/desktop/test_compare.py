@@ -35,22 +35,21 @@ class Measurements(unittest.TestCase):
             self.assertEqual(trial.manage_button(image, 1024), (962, 390 if trial.WIN else 361))
 
     @unittest.skipUnless(sys.platform == 'darwin', 'requires Quartz')
-    def test_scroll_avoids_floating_windows_without_clicking(self):
-        window = dict(kCGWindowOwnerPID=42, kCGWindowLayer=0,
-                      kCGWindowBounds=dict(X=10, Y=25, Width=1000, Height=700))
-        overlay = dict(kCGWindowOwnerPID=7, kCGWindowLayer=8,
-                       kCGWindowBounds=dict(X=300, Y=150, Width=400, Height=300))
-        with patch.object(mac_ui, 'q') as quartz, patch.object(mac_ui.time, 'sleep'):
-            quartz.CGWindowListCopyWindowInfo.return_value = [overlay, window]
+    def test_scroll_hovers_and_sends_wheel_at_same_window_relative_point(self):
+        bounds = dict(X=10, Y=25, Width=1000, Height=700)
+        with patch.object(mac_ui, 'q') as quartz, patch.object(mac_ui.time, 'sleep'), \
+                patch.object(mac_ui, 'visible', return_value=[bounds]), \
+                patch.object(mac_ui, 'foreground', return_value=True) as foreground:
             mac_ui.scroll_settings(42)
-            point = (710, 550)
+            point = (610, 424)
             quartz.CGEventCreateMouseEvent.assert_called_once_with(None, quartz.kCGEventMouseMoved, point, 0)
+            quartz.CGEventCreateScrollWheelEvent.assert_called_with(None, quartz.kCGScrollEventUnitPixel, 1, -150)
             self.assertGreater(quartz.CGEventSetLocation.call_count, 0)
             for event in quartz.CGEventSetLocation.call_args_list:
                 self.assertEqual(event.args[1], point)
-            overlay['kCGWindowBounds'] = window['kCGWindowBounds']
+            foreground.return_value = False
             quartz.CGEventPost.reset_mock()
-            with self.assertRaisesRegex(RuntimeError, 'obstructed'):
+            with self.assertRaisesRegex(RuntimeError, 'foreground'):
                 mac_ui.scroll_settings(42)
             quartz.CGEventPost.assert_not_called()
 

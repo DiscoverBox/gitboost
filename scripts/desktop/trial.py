@@ -152,16 +152,18 @@ def open_node_editor(ui, pid):
     ui.click(pid, 60, 329)
     time.sleep(1)
     tag = 'GitBoost-settings' if os.getenv('PROTECTED_CORE') else 'Input-settings'
+
+    def locate(name):
+        ui.capture(pid, name)
+        with Image.open(ROOT / (name + '.png')) as image:
+            return manage_button(image.convert('RGB'), ui.logical_width(pid))
+
     if not WIN:
-        ui.capture(pid, tag + '-top')
-        with Image.open(ROOT / (tag + '-top.png')) as image:
-            assert manage_button(image.convert('RGB'), ui.logical_width(pid)) is None, 'expected settings at top'
+        assert locate(tag + '-top') is None, 'expected node links below the viewport'
     for _ in range(3):
         ui.scroll_settings(pid)
         time.sleep(1)
-        ui.capture(pid, tag)
-        with Image.open(ROOT / (tag + '.png')) as image:
-            button = manage_button(image.convert('RGB'), ui.logical_width(pid))
+        button = locate(tag)
         if button:
             ui.click(pid, *button)
             return
