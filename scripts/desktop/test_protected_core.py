@@ -9,13 +9,13 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import package
 import protected_core as core
 
 
 class CoreTests(unittest.TestCase):
     def test_native_build_defaults_and_cargo_staging(self):
         import tomllib
-        import package
         features = tomllib.loads((core.ROOT / 'Cargo.toml').read_text())['features']
         self.assertIn('protected-core', features['default'])
         self.assertTrue(package.PROTECTED)
@@ -45,6 +45,16 @@ class CoreTests(unittest.TestCase):
                 core.prepare(core.WINDOWS)
             fetch.assert_called_once()
             load.assert_not_called()
+
+    def test_rejects_release_strings_in_both_encodings(self):
+        package.check_release_strings('GitBoost', '恢复 Git 配置'.encode())
+        for text in ('https://fastgit.cc/https://github.com/', '系统节点目录解密失败',
+                     '地址中不能包含用户名、密码或 Token'):
+            for encoding in ('utf-8', 'utf-16le'):
+                with self.subTest(text=text, encoding=encoding):
+                    with self.assertRaisesRegex(ValueError, 'plaintext release string') as err:
+                        package.check_release_strings('test', b'X' + text.encode(encoding) + b'Z')
+                    self.assertNotIn(text, str(err.exception))
 
     def test_requires_pinned_source_and_payload_before_loading(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(core, 'STAGE', Path(tmp)), \

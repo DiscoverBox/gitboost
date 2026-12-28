@@ -10,5 +10,6 @@ dynamic = ["dep:libloading"]
 ffi = []
 
 [dependencies]
+obfstr = "0.4.6"
 libloading = { version = "0.8.9", optional = true }
 url = "2"

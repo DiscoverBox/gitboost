@@ -31,6 +31,7 @@ default = ["protected-core"]
 protected-core = ["gitboost-core/dynamic"]
 
 [dependencies]
+obfstr = "0.4.6"
 gitboost-core = { path = "crates/gitboost-core" }
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "tokio", "x11", "wayland", "image-without-codecs", "advanced-shaping"] }
 image = { version = "0.25", default-features = false, features = ["png", "webp"] }

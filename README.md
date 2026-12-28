@@ -192,6 +192,10 @@ macOS 把 `libgitboost_core.dylib` 放在应用的 `Contents/Frameworks/`，Wind
 
 ### Release 二进制检查
 
+普通版和保护版的 Release 构建都使用 `obfstr` 处理 3 个节点目录地址、默认代理地址、测速仓库地址、7 条目录提示和 16 条地址校验提示。保护版先编译核心库，再对原有四个入口执行 VMProtect 虚拟化。地址校验入口负责选择规则和返回错误，逐字符扫描由独立的原生函数执行。默认开发构建保留原文。程序运行时会还原字符串，源码和本地缓存仍可读取，不能用这种方式保管密钥。
+
+打包脚本检查桌面端、CLI 和所用的核心库。制作核心库时还会在虚拟化前后分别检查。发现[检查清单](scripts/desktop/package.py)中的完整 UTF-8 或 UTF-16LE 明文会终止构建。调整受保护的地址或提示时，请同步更新 `RELEASE_STRINGS`，并运行 `python3 -m unittest discover -s scripts/desktop -p test_protected_core.py`。
+
 macOS 和 Windows 的 Release 构建启用 Thin LTO，每个 crate 使用一个代码生成单元。`trim-paths = "object"` 清理编译产物中的本机源码路径，保留本地编译诊断路径。`strip = "symbols"` 剥离符号，Windows MSVC 额外传入 `/DEBUG:NONE`，避免链接器生成 PDB 引用。
 
 自动构建检查安装后的桌面端和命令行程序。发现当前工作区、常见用户目录或 Cargo 依赖缓存的路径前缀时，检查失败。相对源码路径和 Rust 标准库的虚拟路径可以保留。macOS 仅保留必要的 Mach-O header 符号，Windows 不得携带 COFF 符号表或 CodeView/PDB 引用。这些构建选项不会混淆业务代码或隐藏内嵌密钥。

@@ -1,9 +1,9 @@
 {
-  "tag": "core-v1.0.0-1",
+  "tag": "core-v1.0.0-2",
   "abi": 1,
-  "source_sha256": "649acbedb4a04dfd1fe0fcb3fabb65baed3092b9dc1d2a30500aff527a1fdece",
+  "source_sha256": "dccb00c5c7f59972bf5069284ad0aa4583184b5c60cb80b8cfd7e37052199362",
   "sha256": {
-    "gitboost_core.dll": "d74e0bcc89ceea182608027bcd24245bd12aa3e767d545274fbe4f7f367677cc",
-    "libgitboost_core.dylib": "10dce2fe195f916bd8cb2492dfb61db24d7b8051896d2f5732a0a62567f6471b"
+    "gitboost_core.dll": "069b3b9116449f193a95bf4c5234ee94199a384bc77e693123bb624a780901b8",
+    "libgitboost_core.dylib": "87db9e97f5d65ca76394922e7dddfac75c12978d8d1a523936607b6600e96ff4"
   }
 }
