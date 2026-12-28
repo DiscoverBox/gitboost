@@ -18,6 +18,21 @@ if sys.platform == 'darwin':
 
 
 class Measurements(unittest.TestCase):
+    def test_only_click_manage_after_scrolling_both_node_links_into_view(self):
+        from PIL import Image
+        for scale in (1, 2):
+            image = Image.new('RGB', (1024 * scale, 681 * scale), 'white')
+            def blue(x, y):
+                image.paste('#1377cc', ((x - 6) * scale, (y - 5) * scale,
+                                        (x + 6) * scale, (y + 6) * scale))
+            for x in (918, 962):
+                blue(x, 120)  # Save button
+                blue(x, 413)  # Refresh link below the node
+            blue(918, 361)
+            self.assertIsNone(trial.manage_button(image, 1024))
+            blue(962, 361)
+            self.assertEqual(trial.manage_button(image, 1024), (962, 390 if trial.WIN else 361))
+
     def test_live_profile_does_not_inherit_checkout_config(self):
         env = dict(os.environ, GIT_DIR='checkout', GIT_CONFIG_COUNT='2',
                    GIT_CONFIG_KEY_0='credential.helper', GIT_CONFIG_VALUE_0='store',

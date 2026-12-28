@@ -127,17 +127,41 @@ def launch(profile):
         raise
 
 
+def manage_button(screen, width):
+    # The trial profile contains one custom node. Look for the blue Manage
+    # link next to Test below the settings switches, not the Save button.
+    inset = 22 if width <= 948 else 34 if width <= 1080 else 54
+    scale = screen.width / width
+    x = width - inset - 28
+
+    def link_at(center, y):
+        span = range(round((center - 12) * scale), round((center + 12) * scale))
+        pixels = (screen.getpixel((column, y)) for column in span)
+        return sum(r < 125 and b > 170 and b - g > 50 and g - r > 30 for r, g, b in pixels) >= 2
+
+    rows = [y for y in range(screen.height // 3, screen.height - round(290 * scale))
+            if link_at(x, y) and link_at(x - 44, y)]
+    if len(rows) >= 5:
+        return x, round((rows[0] + rows[-1]) / (2 * scale)) + (29 if WIN else 0)
+    return None
+
+
 def open_node_editor(ui, pid):
+    from PIL import Image
     ui.focus(pid)
     ui.click(pid, 60, 329)
     time.sleep(1)
-    # The single trial node can sit below the fold. Jump to the bottom of
-    # the settings scrollbar and locate Manage relative to the footer.
-    ui.scroll_settings(pid)
-    time.sleep(1)
-    width = ui.logical_width(pid)
-    inset = 22 if width <= 948 else 34 if width <= 1080 else 54
-    ui.click(pid, -inset - 28, -319)
+    tag = 'GitBoost-settings' if os.getenv('PROTECTED_CORE') else 'Input-settings'
+    for _ in range(3):
+        ui.scroll_settings(pid)
+        time.sleep(1)
+        ui.capture(pid, tag)
+        with Image.open(ROOT / (tag + '.png')) as image:
+            button = manage_button(image.convert('RGB'), ui.logical_width(pid))
+        if button:
+            ui.click(pid, *button)
+            return
+    raise RuntimeError('Manage link not visible after scrolling settings')
 
 
 def pinyin(pid, nodes):
