@@ -6,6 +6,16 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+function checkBuildPaths(bytes) {
+  const workspace = fileURLToPath(new URL("../", import.meta.url)).replaceAll("\\", "/");
+  for (const prefix of [workspace, "/Users/", "/home/", "/registry/src/", "/git/checkouts/"]) {
+    for (const variant of [prefix, prefix.replaceAll("/", "\\")]) {
+      assert.ok(!bytes.includes(variant) && !bytes.includes(Buffer.from(variant, "utf16le")),
+        "发布二进制保留了本机编译路径，请检查 release 的 trim-paths 设置");
+    }
+  }
+}
+
 // Check the shipped executable, so a profile override cannot silently undo stripping.
 export function inspectReleaseBinary(bytes) {
   assert.ok(bytes.length >= 64, "二进制 header 不完整");
@@ -61,7 +71,8 @@ export function inspectReleaseBinary(bytes) {
     }
     assert.ok(defined.every((name) => name === "__mh_execute_header"),
       `发布二进制未剥离符号：保留 ${defined.length} 个已定义符号`);
-    return { format: "Mach-O ARM64", bytes: bytes.length, definedSymbols: defined.length, stripped: true, bla: false };
+    checkBuildPaths(bytes);
+    return { format: "Mach-O ARM64", bytes: bytes.length, definedSymbols: defined.length, stripped: true, bla: false, buildPaths: false };
   }
 
   assert.equal(bytes.toString("ascii", 0, 2), "MZ", "不支持的二进制格式");
@@ -111,7 +122,8 @@ export function inspectReleaseBinary(bytes) {
   } else {
     assert.equal(debugRva, 0, "PE debug directory 长度无效");
   }
-  return { format: "PE x64", bytes: bytes.length, coffSymbols: 0, pdbReference: false, debugTypes, stripped: true, bla: false };
+  checkBuildPaths(bytes);
+  return { format: "PE x64", bytes: bytes.length, coffSymbols: 0, pdbReference: false, debugTypes, stripped: true, bla: false, buildPaths: false };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

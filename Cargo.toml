@@ -17,6 +17,9 @@ path = "src/main.rs"
 
 [profile.release]
 strip = "symbols"
+trim-paths = "object"
+lto = "thin"
+codegen-units = 1
 
 [workspace]
 members = ["crates/gitboost-core"]
