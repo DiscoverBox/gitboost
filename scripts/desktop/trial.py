@@ -152,8 +152,12 @@ def open_node_editor(ui, pid):
     ui.click(pid, 60, 329)
     time.sleep(1)
     tag = 'GitBoost-settings' if os.getenv('PROTECTED_CORE') else 'Input-settings'
-    for _ in range(3):
-        ui.scroll_settings(pid)
+    for attempt in range(3):
+        if attempt and not WIN:
+            print('Retrying scroll after tray reopen:', ui.diagnosis(pid), flush=True)
+            ui.drag_settings_scrollbar(pid)
+        else:
+            ui.scroll_settings(pid)
         time.sleep(1)
         ui.capture(pid, tag)
         with Image.open(ROOT / (tag + '.png')) as image:
