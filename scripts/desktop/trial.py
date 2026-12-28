@@ -152,12 +152,8 @@ def open_node_editor(ui, pid):
     ui.click(pid, 60, 329)
     time.sleep(1)
     tag = 'GitBoost-settings' if os.getenv('PROTECTED_CORE') else 'Input-settings'
-    for attempt in range(3):
-        if attempt and not WIN:
-            print('Retrying scroll after tray reopen:', ui.diagnosis(pid), flush=True)
-            ui.drag_settings_scrollbar(pid)
-        else:
-            ui.scroll_settings(pid)
+    for _ in range(3):
+        ui.scroll_settings(pid)
         time.sleep(1)
         ui.capture(pid, tag)
         with Image.open(ROOT / (tag + '.png')) as image:
@@ -165,7 +161,7 @@ def open_node_editor(ui, pid):
         if button:
             ui.click(pid, *button)
             return
-    raise RuntimeError('Manage link not visible after scrolling settings')
+    raise TimeoutError('Manage link not visible after scrolling settings')
 
 
 def pinyin(pid, nodes):
@@ -229,7 +225,23 @@ def exercise(profile, result):
         compare.wait_for(lambda: compare.check(proc, True), 'recovered main window')
         time.sleep(2)
         try:
-            result['ime'] = pinyin(proc.pid, nodes)
+            try:
+                result['ime'] = pinyin(proc.pid, nodes)
+            except TimeoutError as error:
+                if WIN:
+                    raise
+                # Separate a missed scroll in the recovered status-item window
+                # from IME support. Keep the evidence and reuse the same profile.
+                result['recoveredEditorError'] = str(error)
+                print('Recovered window:', error, 'Retrying IME on foreground launch.', flush=True)
+                compare.screen(proc.pid, 'GitBoost-recovered-settings')
+                compare.stop(proc)
+                proc = psutil.Popen([str(compare.executable()), '--isolated'],
+                                    env=environment(profile), cwd=profile)
+                compare.wait_for(lambda: compare.check(proc, True), 'foreground relaunch', 25)
+                time.sleep(2)
+                assert preferences(settings) == before
+                result['ime'] = pinyin(proc.pid, nodes)
         except Exception as error:
             result['ime'] = dict(status='unverified', error=type(error).__name__)
             print('IME trial could not finish:', error)
