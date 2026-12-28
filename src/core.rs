@@ -290,7 +290,7 @@ impl AppCore {
         if system_corrupt || !self.paths.system_nodes.exists() {
             atomic_write_json(
                 &self.paths.system_nodes,
-                &vec![FASTGIT_REWRITE_BASE.to_string()],
+                &vec![release_string!(FASTGIT_REWRITE_BASE)],
             )?;
         }
         Ok(())
@@ -1872,7 +1872,7 @@ impl AppCore {
                 .routes()?
                 .first()
                 .map(|route| route.repository_url.clone())
-                .unwrap_or_else(|| TEST_REPOSITORY.into());
+                .unwrap_or_else(|| release_string!(TEST_REPOSITORY));
             match git::effective_urls(&self.paths.gitconfig, &sample) {
                 Ok((fetch, push)) => (
                     sample,
@@ -1998,13 +1998,12 @@ fn validate_configuration(
     let mut checks = Vec::new();
     match settings.route_scope {
         RouteScope::Global => {
-            let suffix = TEST_REPOSITORY
+            let repository = release_string!(TEST_REPOSITORY);
+            let suffix = repository
                 .strip_prefix("https://github.com/")
                 .expect("内置测试地址始终是 GitHub HTTPS 地址");
-            checks.push((
-                TEST_REPOSITORY.to_string(),
-                format!("{}{suffix}", node.rewrite_base),
-            ));
+            let expected = format!("{}{suffix}", node.rewrite_base);
+            checks.push((repository, expected));
         }
         RouteScope::Allowlist => {
             if settings.requires_routes() && routes.is_empty() {
@@ -2256,7 +2255,7 @@ where
 
 fn normalize_system_urls(urls: Vec<String>) -> Result<Vec<String>, String> {
     if urls.is_empty() {
-        return Err("系统节点目录不能为空".into());
+        return Err(release_string!("系统节点目录不能为空"));
     }
     if urls.len() > MAX_SYSTEM_NODES {
         return Err(format!("系统节点目录最多包含 {MAX_SYSTEM_NODES} 个地址"));
@@ -2271,7 +2270,7 @@ fn normalize_system_urls(urls: Vec<String>) -> Result<Vec<String>, String> {
         }
     }
     if normalized.is_empty() {
-        return Err("系统节点目录没有有效地址".into());
+        return Err(release_string!("系统节点目录没有有效地址"));
     }
     Ok(normalized)
 }
@@ -2284,33 +2283,38 @@ fn parse_system_catalog(bytes: &[u8]) -> Result<Vec<String>, String> {
     }
     let nonce = BASE64
         .decode(catalog.nonce)
-        .map_err(|_| "系统节点目录 nonce 无效".to_string())?;
+        .map_err(|_| release_string!("系统节点目录 nonce 无效"))?;
     if nonce.len() != 12 {
-        return Err("系统节点目录 nonce 长度无效".into());
+        return Err(release_string!("系统节点目录 nonce 长度无效"));
     }
     let ciphertext = BASE64
         .decode(catalog.ciphertext)
-        .map_err(|_| "系统节点目录密文无效".to_string())?;
+        .map_err(|_| release_string!("系统节点目录密文无效"))?;
     let cipher = Aes256Gcm::new_from_slice(&SYSTEM_NODE_CATALOG_KEY)
-        .map_err(|_| "系统节点目录密钥无效".to_string())?;
+        .map_err(|_| release_string!("系统节点目录密钥无效"))?;
     let plaintext = cipher
         .decrypt(Nonce::from_slice(&nonce), ciphertext.as_ref())
-        .map_err(|_| "系统节点目录解密失败".to_string())?;
+        .map_err(|_| release_string!("系统节点目录解密失败"))?;
     let urls: Vec<String> = serde_json::from_slice(&plaintext)
         .map_err(|error| format!("系统节点目录内容无效：{error}"))?;
     normalize_system_urls(urls)
 }
 
 fn fetch_system_catalog() -> Result<Vec<u8>, String> {
-    fetch_system_catalog_from(&SYSTEM_NODE_CATALOG_URLS, fetch_system_catalog_url)
+    fetch_system_catalog_from(fetch_system_catalog_url)
 }
 
-fn fetch_system_catalog_from<F>(urls: &[&str], mut fetch: F) -> Result<Vec<u8>, String>
+fn fetch_system_catalog_from<F>(mut fetch: F) -> Result<Vec<u8>, String>
 where
     F: FnMut(&str) -> Result<Vec<u8>, String>,
 {
+    let urls = [
+        release_string!(SYSTEM_NODE_CATALOG_URLS[0]),
+        release_string!(SYSTEM_NODE_CATALOG_URLS[1]),
+        release_string!(SYSTEM_NODE_CATALOG_URLS[2]),
+    ];
     let mut errors = Vec::with_capacity(urls.len());
-    for url in urls {
+    for url in &urls {
         match fetch(url) {
             Ok(output) => return Ok(output),
             Err(error) => errors.push(error),
@@ -3075,14 +3079,17 @@ pub(crate) mod tests {
 
         let mut catalog: serde_json::Value = serde_json::from_slice(bytes).unwrap();
         catalog["ciphertext"] = serde_json::Value::String("AAAA".into());
-        assert!(parse_system_catalog(&serde_json::to_vec(&catalog).unwrap()).is_err());
+        assert_eq!(
+            parse_system_catalog(&serde_json::to_vec(&catalog).unwrap()).unwrap_err(),
+            "系统节点目录解密失败"
+        );
         assert!(parse_system_catalog(br#"["https://fastgit.cc"]"#).is_err());
     }
 
     #[test]
     fn system_catalog_tries_each_fallback_in_order() {
         let mut requested = Vec::new();
-        let output = fetch_system_catalog_from(&SYSTEM_NODE_CATALOG_URLS, |url| {
+        let output = fetch_system_catalog_from(|url| {
             requested.push(url.to_string());
             if url.contains("cdn.jsdmirror.com") {
                 Ok(include_bytes!("../nodes.enc.json").to_vec())

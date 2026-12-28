@@ -31,6 +31,46 @@ def run(*args):
     subprocess.run(args, check=True, timeout=1800 if args[0] == 'cargo' else 180)
 
 
+# Independent of the Rust call sites so removing a macro cannot weaken the check.
+RELEASE_STRINGS = (
+    'https://cdn.jsdelivr.net/gh/DiscoverBox/gitboost@main/nodes.enc.json',
+    'https://cdn.bili33.top/gh/DiscoverBox/gitboost@main/nodes.enc.json',
+    'https://cdn.jsdmirror.com/gh/DiscoverBox/gitboost@main/nodes.enc.json',
+    'https://fastgit.cc/https://github.com/',
+    'https://github.com/octocat/Hello-World.git',
+    '系统节点目录不能为空',
+    '系统节点目录没有有效地址',
+    '系统节点目录 nonce 无效',
+    '系统节点目录 nonce 长度无效',
+    '系统节点目录密文无效',
+    '系统节点目录密钥无效',
+    '系统节点目录解密失败',
+    '地址为空',
+    '不接受占位符或通配符',
+    '不是有效 URL',
+    '仅接受 HTTPS',
+    '地址中不能包含用户名、密码或 Token',
+    '地址中不能包含查询参数或片段',
+    '地址缺少主机名',
+    '无法规范化端口',
+    '仓库地址为空',
+    '请输入 owner/repository 或完整的 GitHub HTTPS 地址',
+    '仅接受 https://github.com/ 下的仓库',
+    'GitHub 仓库地址不能指定自定义端口',
+    '仓库地址不能包含凭据、查询参数或片段',
+    '仓库地址必须是 github.com/owner/repository',
+    '仓库 owner 和名称不能为空',
+    '仓库简写必须是 owner/repository 格式',
+)
+
+
+def check_release_strings(name, data):
+    for index, text in enumerate(RELEASE_STRINGS, 1):
+        for encoding in ('utf-8', 'utf-16le'):
+            if text.encode(encoding) in data:
+                raise ValueError(f'{name}: plaintext release string #{index} ({encoding})')
+
+
 def build_pkg(source, info, pkg):
     work = source.parent
     identifier = info['CFBundleIdentifier']
@@ -188,7 +228,9 @@ def build():
         shutil.copy2(library, ROOT / 'target' / target / 'release')
     for name in (BINARY, CLI):
         filename = name + ('.exe' if WIN else '')
-        shutil.copy2(ROOT / 'target' / target / 'release' / filename, native / filename)
+        source = ROOT / 'target' / target / 'release' / filename
+        check_release_strings(filename, source.read_bytes())
+        shutil.copy2(source, native / filename)
     OUTPUT.mkdir(exist_ok=True)
     version = tomllib.loads((ROOT / 'Cargo.toml').read_text())['package']['version']
     return build_windows(version) if WIN else build_mac(version)

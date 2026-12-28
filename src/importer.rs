@@ -61,9 +61,18 @@ mod tests {
 
     #[test]
     fn rejects_credentials_queries_and_wrong_shape() {
-        assert!(normalize_rewrite_base("https://token@fastgit.cc/https://github.com/").is_err());
+        assert_eq!(
+            normalize_rewrite_base("https://token@fastgit.cc/https://github.com/").unwrap_err(),
+            "地址中不能包含用户名、密码或 Token"
+        );
         assert!(normalize_rewrite_base("https://fastgit.cc/https://github.com/?token=x").is_err());
-        assert!(normalize_rewrite_base("https://fastgit.cc/{url}").is_err());
+        for token in ['{', '}', '<', '>', '$', '*'] {
+            let input = format!("https://fastgit.cc/路径{token}");
+            assert_eq!(
+                normalize_rewrite_base(&input).unwrap_err(),
+                "不接受占位符或通配符"
+            );
+        }
         assert!(normalize_rewrite_base("http://fastgit.cc").is_err());
     }
 
@@ -85,7 +94,10 @@ mod tests {
             normalize_repository_url("github.com/anthropics/skills").unwrap(),
             "https://github.com/anthropics/skills.git"
         );
-        assert!(normalize_repository_url("https://github.com/openai/codex/issues").is_err());
+        assert_eq!(
+            normalize_repository_url("https://github.com/openai/codex/issues").unwrap_err(),
+            "仓库地址必须是 github.com/owner/repository"
+        );
         assert!(normalize_repository_url("git@github.com:anthropics/skills.git").is_err());
         assert!(normalize_repository_url("other.example/anthropics/skills.git").is_err());
     }
@@ -123,6 +135,10 @@ mod tests {
             "https://github.com/owner/repo?token=x",
             "https://github.com/owner/repo#fragment",
             "https://github.com/所有者/repo",
+            "https://github.com/org/仓库",
+            "org_name/repo",
+            "org.name/repo",
+            "org/repo+name",
             "https://github.com/owner/re po",
             "ssh://git@github.com/owner/repo",
             "git@github.com:owner/repo.git",

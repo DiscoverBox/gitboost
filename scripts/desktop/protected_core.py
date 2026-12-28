@@ -13,6 +13,7 @@ import sys
 import tempfile
 import urllib.request
 
+from package import check_release_strings
 import vmprotect as vmp
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -87,29 +88,32 @@ def produce(target):
                  '-Clink-arg=-Wl,-platform_version,macos,12.0,12.3',
                  f'-Clink-arg=-Wl,-install_name,@rpath/{name}']
         inspect = vmp.check_image
-    # Dependency panic locations can include the maintainer's Cargo home.
-    env['RUSTFLAGS'] = (env.get('RUSTFLAGS', '') + f' --remap-path-prefix={Path.home()}=/build').strip()
+    # Let Cargo's release trim-paths remap individual dependency roots.
     subprocess.run([*cargo, 'rustc', '--target', target, '--locked', '--release',
                     '-p', 'gitboost-core', '--lib', '--features', 'ffi', '--crate-type', 'cdylib',
                     '--target-dir', build, '--', *flags], cwd=ROOT, env=env, check=True)
     lib = build / target / 'release' / name
-    if os.fsencode(Path.home()) + b'/' in lib.read_bytes():
-        raise ValueError('Local home path still present in the library')
-    inspect(lib.read_bytes(), False)
+    data = lib.read_bytes()
+    if os.fsencode(Path.home()) + b'/' in data or b'/registry/src/' in data:
+        raise ValueError('Local build path still present in the library')
+    check_release_strings(name, data)
+    inspect(data, False)
     addresses = entrypoints(lib, target)
     vmp.WORK.mkdir(parents=True, exist_ok=True)
     job = Path(tempfile.mkdtemp(dir=vmp.WORK, prefix='core-'))
     folder = job / 'protect' / name
     folder.mkdir(parents=True)
     shutil.copyfile(lib, folder / 'input')
-    digest = hashlib.sha256(lib.read_bytes()).hexdigest()
+    digest = hashlib.sha256(data).hexdigest()
     marker = f'GITBOOST_VERIFIED {digest} {len(addresses)}'
     (folder / 'verify.lua').write_text(vmp.selection_script(addresses, marker))
     (folder / 'project.vmp').write_text(vmp.PROJECT)
     (job / f'{name}.json').write_text(json.dumps(dict(addresses=addresses, sha256=digest)))
     vmp.run_vm(job / 'protect', (name,))
     result = job / name
-    result.write_bytes(vmp.verify(job, name, inspect))
+    protected = vmp.verify(job, name, inspect)
+    check_release_strings(name, protected)
+    result.write_bytes(protected)
     if target == vmp.TARGET:
         subprocess.run(['codesign', '--force', '--sign', '-', result], check=True)
         subprocess.run(['codesign', '--verify', '--strict', result], check=True)
@@ -137,6 +141,7 @@ def prepare(target, download=False):
         check_dll(data, True)
     else:
         vmp.check_image(data, True)
+    check_release_strings(name, data)
     if download:
         STAGE.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)

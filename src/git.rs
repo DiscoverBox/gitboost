@@ -157,11 +157,18 @@ fn hide_console(_command: &mut Command) {}
 
 pub fn test_node(node: &NodeDefinition, previous: &HealthSummary) -> HealthSummary {
     let mut next = previous.clone();
+    let repository = release_string!(TEST_REPOSITORY);
     for _ in 0..2 {
         let started = Instant::now();
         let config = format!("url.{}.insteadOf=https://github.com/", node.rewrite_base);
         let result = run_git_with_environment(
-            ["-c", config.as_str(), "ls-remote", TEST_REPOSITORY, "HEAD"],
+            [
+                "-c",
+                config.as_str(),
+                "ls-remote",
+                repository.as_str(),
+                "HEAD",
+            ],
             None,
             COMMAND_TIMEOUT,
             GitEnvironment::AnonymousProbe,
