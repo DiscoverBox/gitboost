@@ -32,8 +32,8 @@ def prepare(profile, target):
                str(ROOT / 'Cargo.toml'), '--test', 'live_profile']
     if target:
         command.extend(['--target', target])
-    if os.getenv('PROTECTED_CORE') == 'true':
-        command.extend(['--features', 'protected-core'])
+    if os.getenv('PROTECTED_CORE') == 'false':
+        command.append('--no-default-features')
     return subprocess.run(command + ['--', '--ignored', '--nocapture'], cwd=ROOT,
                           env=environment(profile), timeout=600).returncode == 0
 

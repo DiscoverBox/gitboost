@@ -24,6 +24,7 @@ default-members = ["."]
 exclude = ["scripts/obfuscate"]
 
 [features]
+default = ["protected-core"]
 protected-core = ["gitboost-core/dynamic"]
 
 [dependencies]

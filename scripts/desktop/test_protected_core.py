@@ -13,6 +13,38 @@ import protected_core as core
 
 
 class CoreTests(unittest.TestCase):
+    def test_native_build_defaults_and_cargo_staging(self):
+        import tomllib
+        import package
+        features = tomllib.loads((core.ROOT / 'Cargo.toml').read_text())['features']
+        self.assertIn('protected-core', features['default'])
+        self.assertTrue(package.PROTECTED)
+        for target, name in core.FILES.items():
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                profile = root / 'custom-target' / target / 'debug'
+                library = root / name
+                library.write_bytes(b'verified test payload')
+                with patch.object(core, 'prepare', return_value=library) as prepare:
+                    core.stage(target, profile / 'build/gitboost-hash/out')
+                    prepare.assert_called_once_with(target)
+                for folder in (profile, profile / 'deps'):
+                    self.assertEqual((folder / name).read_bytes(), library.read_bytes())
+
+    def test_default_fetch_checks_digest_before_caching_and_never_replaces_bad_cache(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(core, 'STAGE', Path(tmp)), \
+                patch.object(core.urllib.request, 'urlopen') as fetch, patch.object(core.ctypes, 'CDLL') as load:
+            fetch.return_value.__enter__.return_value.read.return_value = b'invalid'
+            with self.assertRaisesRegex(ValueError, 'SHA-256'):
+                core.prepare(core.WINDOWS)
+            path = core.STAGE / core.FILES[core.WINDOWS]
+            self.assertFalse(path.exists())
+            path.write_bytes(b'bad cache')
+            with self.assertRaisesRegex(ValueError, 'SHA-256'):
+                core.prepare(core.WINDOWS)
+            fetch.assert_called_once()
+            load.assert_not_called()
+
     def test_requires_pinned_source_and_payload_before_loading(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(core, 'STAGE', Path(tmp)), \
                 patch.object(core, 'MANIFEST', Path(tmp) / 'manifest.json'), \
