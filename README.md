@@ -175,7 +175,7 @@ python3 scripts/desktop/protected_core.py produce x86_64-pc-windows-msvc
 
 两次命令分别打印文件路径、最终文件 SHA-256 和源码摘要。每次保护可能得到不同字节。更新 [manifest.json](protected/manifest.json) 的两个文件摘要、源码摘要和唯一的 `core-v*` 标签。变更核心逻辑、FFI 或相关依赖时重做两份库。变更 ABI 时同步升级导出版本、加载器和构建检查。只改界面或调用端时可以继续使用已锁定的库。
 
-**本机验证与打包**　首次构建会从 GitHub Release 下载对应平台的库到 `target/protected-core/`。离线构建可预先放入清单对应的库。Cargo 会将校验后的库复制到当前构建目录及测试程序所在的 `deps/`。缓存校验失败时构建停止，可运行 `python3 scripts/desktop/protected_core.py fetch aarch64-apple-darwin` 重新下载。Windows 使用 `python` 和 `x86_64-pc-windows-msvc`。
+**本机验证与打包**　首次构建会从 GitHub Release 下载对应平台的库到 `target/protected-core/`。离线构建可预先放入清单对应的库。Cargo 会将校验后的库复制到当前构建目录，供应用和测试程序共用。缓存校验失败时构建停止，可运行 `python3 scripts/desktop/protected_core.py fetch aarch64-apple-darwin` 重新下载。Windows 使用 `python` 和 `x86_64-pc-windows-msvc`。
 
 ```bash
 cargo test --locked

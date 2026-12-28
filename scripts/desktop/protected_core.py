@@ -157,17 +157,17 @@ def prepare(target, download=None):
 
 
 def stage(target, out_dir):
-    # Cargo uses <profile>/build/<package-hash>/out, including custom target dirs.
-    profile = out_dir.parents[2]
+    # The pinned Cargo toolchain uses <profile>/build/gitboost/<hash>/out.
+    if out_dir.name != 'out' or out_dir.parents[1].name != 'gitboost' or out_dir.parents[2].name != 'build':
+        raise ValueError(f'Unexpected Cargo OUT_DIR: {out_dir}')
+    profile = out_dir.parents[3]
     path = prepare(target)
     for source in (MANIFEST, Path(__file__), Path(vmp.__file__), ROOT / 'crates/gitboost-core', path):
         print(f'cargo:rerun-if-changed={source}')
-    for folder in (profile, profile / 'deps'):
-        folder.mkdir(parents=True, exist_ok=True)
-        dest = folder / path.name
-        if not dest.exists() or dest.read_bytes() != path.read_bytes():
-            shutil.copyfile(path, dest)
-        print(f'cargo:rerun-if-changed={dest}')
+    dest = profile / path.name
+    if not dest.exists() or dest.read_bytes() != path.read_bytes():
+        shutil.copyfile(path, dest)
+    print(f'cargo:rerun-if-changed={dest}')
 
 
 def test(target):

@@ -26,10 +26,11 @@ class CoreTests(unittest.TestCase):
                 library = root / name
                 library.write_bytes(b'verified test payload')
                 with patch.object(core, 'prepare', return_value=library) as prepare:
-                    core.stage(target, profile / 'build/gitboost-hash/out')
+                    out_dir = profile / 'build/gitboost/a8fc5bdc567e736f/out'
+                    out_dir.mkdir(parents=True)
+                    core.stage(target, out_dir)
                     prepare.assert_called_once_with(target)
-                for folder in (profile, profile / 'deps'):
-                    self.assertEqual((folder / name).read_bytes(), library.read_bytes())
+                self.assertEqual((profile / name).read_bytes(), library.read_bytes())
 
     def test_default_fetch_checks_digest_before_caching_and_never_replaces_bad_cache(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(core, 'STAGE', Path(tmp)), \
