@@ -41,7 +41,7 @@ Windows 要先安装 [Git for Windows](https://git-scm.com/download/win)。macOS
 
 打开 GitBoost，先看“总览”页。首次安装时“系统 Git 配置”显示“未接入”。启用加速后，这里会显示配置是否生效，“连接质量”会显示线路状态和延迟。
 
-![GitBoost 启用成功后的总览示例](images/guide-overview.png)
+![首次启用前的总览，系统 Git 配置显示未接入](images/guide-overview.png)
 
 页面提示“未检测到系统 Git”时，先安装 Git，再重新打开 GitBoost。
 
@@ -58,7 +58,7 @@ owner/repository
 https://github.com/owner/repository.git
 ```
 
-点击“加入清单”后，仓库会出现在列表中。
+手动点击“加入清单”时，GitBoost 会检查地址格式和重复项。加入成功只表示地址已保存。通过 [MCP 添加](../README.md#mcp-自动添加公开仓库)时，GitBoost 还会先通过健康线路确认仓库可以匿名读取。
 
 ![设置公开仓库路由清单](images/guide-routes.png)
 
@@ -145,7 +145,7 @@ gitboost clone https://github.com/owner/project.git another-copy
 
 ### 下载公开 GitHub 文件
 
-“文件下载”支持 `github.com` 和 `raw.githubusercontent.com` 下的公开地址。粘贴地址并点击“开始下载”，GitBoost 会先用当前线路做一次小流量探测，再交给系统默认浏览器打开。
+“文件下载”支持 `github.com` 和 `raw.githubusercontent.com` 下的公开地址。粘贴地址并点击“开始下载”，GitBoost 会先用当前线路做小流量探测。当前线路不可用时，会自动探测其他候选线路，找到可用线路后交给系统默认浏览器打开。
 
 ![通过当前线路打开 GitHub 下载地址](images/guide-download.png)
 
@@ -173,7 +173,7 @@ gitboost clone https://github.com/owner/project.git another-copy
 
 ## 5. 设置与恢复
 
-“设置”页集中放置后台健康检查、登录时启动、日志级别、自定义节点和恢复工具。
+“设置”页可以管理后台健康检查、登录时启动、MCP 服务、[智能重试和终端接入](#智能重试默认关闭)。向下滚动可查看日志级别、自定义节点和恢复工具。
 
 ![GitBoost 设置](images/guide-settings.png)
 

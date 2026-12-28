@@ -19,6 +19,31 @@ CLI = os.environ.get('GITBOOST_TEST_CLI')
 REPO = 'https://github.com/org/project.git'
 
 
+def native_git(path):
+    # The TLS test shim must not call an installed GitBoost wrapper back into itself.
+    for directory in path.split(os.pathsep):
+        git = shutil.which('git', path=directory)
+        if git and Path(git).resolve().name != 'gitboost-cli':
+            return os.path.abspath(git)
+    raise FileNotFoundError('Git Smart HTTP tests require a native git on PATH')
+
+
+@unittest.skipUnless(os.name == 'posix', 'requires POSIX symlinks')
+class GitPath(unittest.TestCase):
+    def test_skips_installed_wrapper_before_native_git(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wrapper = root / 'wrapper'
+            wrapper.mkdir()
+            helper = root / 'gitboost-cli'
+            helper.touch(mode=0o755)
+            (wrapper / 'git').symlink_to(helper)
+            (root / 'git').touch(mode=0o755)
+            self.assertEqual(native_git(os.pathsep.join([str(wrapper), tmp])), str(root / 'git'))
+            with self.assertRaises(FileNotFoundError):
+                native_git(str(wrapper))
+
+
 @unittest.skipUnless(CLI and os.name == 'posix', 'set GITBOOST_TEST_CLI to a built console binary')
 class SmartHttp(unittest.TestCase):
     def setUp(self):
@@ -28,7 +53,7 @@ class SmartHttp(unittest.TestCase):
         home = self.home = Path(temp.name)
         self.env = dict(PATH=os.environ['PATH'], HOME=str(home), XDG_DATA_HOME=str(home),
                         GIT_CONFIG_NOSYSTEM='1', GIT_TERMINAL_PROMPT='0', LC_ALL='C')
-        self.git = shutil.which('git')
+        self.git = native_git(self.env['PATH'])
         (home / 'git').symlink_to(Path(CLI).resolve())
         self.env['PATH'] = str(home) + ':' + self.env['PATH']
         self.calls = []

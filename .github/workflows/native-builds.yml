@@ -16,7 +16,7 @@ on:
         description: Exercise public Git, Chinese input and crash recovery
         default: false
   push:
-    branches: [main, integration/iced, codex/iced-native-compare-461289c]
+    branches: [main]
     paths:
       - ".github/workflows/native-builds.yml"
       - ".github/workflows/release.yml"
@@ -122,7 +122,7 @@ jobs:
       - name: Check Start menu or LaunchServices and directory picker
         run: python -u scripts/desktop/package.py check
       - name: Exercise isolated public Git, Chinese input and recovery
-        if: inputs.live || github.ref == 'refs/heads/codex/iced-native-compare-461289c'
+        if: inputs.live
         timeout-minutes: 45
         run: python -u scripts/desktop/trial.py ${{ matrix.target }}
       - name: Two-hour tray and memory check

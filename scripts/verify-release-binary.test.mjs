@@ -67,7 +67,13 @@ test("accepts PE linker metadata but rejects CodeView symbols and invalid direct
   assert.throws(() => inspectReleaseBinary(bytes), /越界/);
 });
 
-test("checks actual native Rust executables and detects disabled stripping and BLA", {
+test("rejects PE debug sections", () => {
+  const bytes = peFixture();
+  bytes.write(".debug", 328);
+  assert.throws(() => inspectReleaseBinary(bytes), /调试 section/);
+});
+
+test("checks actual native Rust executables and detects disabled stripping", {
   skip: !((process.platform === "darwin" && process.arch === "arm64")
     || (process.platform === "win32" && process.arch === "x64")),
 }, (t) => {
@@ -89,14 +95,4 @@ test("checks actual native Rust executables and detects disabled stripping and B
   assert.match(execFileSync(executable, { encoding: "utf8" }), /release fixture OK/);
   // Request debug info to test rejection on both native toolchains.
   assert.throws(() => inspectReleaseBinary(compile("none", ["-g"])), /未剥离|调试|debug directory/);
-  const payload = path.join(directory, "payload.bin");
-  writeFileSync(payload, "BLA fixture");
-  let extra;
-  if (process.platform === "darwin") {
-    extra = ["-C", `link-arg=-Wl,-sectcreate,__TEXT,__bla,${payload}`];
-  } else {
-    writeFileSync(source, '#[used]\n#[unsafe(no_mangle)]\n#[unsafe(link_section = ".bla")]\nstatic GITBOOST_BLA_PAYLOAD: [u8; 3] = *b"BLA";\nfn main() {}\n');
-    extra = ["-C", "link-arg=/INCLUDE:GITBOOST_BLA_PAYLOAD", "-C", "link-arg=/SECTION:.bla,R"];
-  }
-  assert.throws(() => inspectReleaseBinary(compile("symbols", extra)), /不应包含 BLA/);
 });

@@ -1,8 +1,5 @@
 name: macOS Pinyin input comparison
 on:
-  push:
-    branches: [codex/iced-native-compare-461289c]
-    paths: [.github/workflows/iced-ime.yml, scripts/check-macos-ime.py]
   workflow_dispatch:
 
 permissions:

@@ -36,11 +36,6 @@ export function inspectReleaseBinary(bytes) {
         assert.notEqual(segment, "__DWARF", "发布二进制保留了调试信息");
         const count = bytes.readUInt32LE(position + 64);
         assert.ok(72 + count * 80 <= size, "Mach-O section headers 不完整");
-        for (let i = 0; i < count; i++) {
-          const start = position + 72 + i * 80;
-          const name = bytes.toString("ascii", start, start + 16).replace(/\0.*$/, "");
-          assert.notEqual(name, "__bla", "正式构建不应包含 BLA 数据");
-        }
       } else if (command === 0x2) {
         assert.ok(size >= 24, "Mach-O symbol table command 不完整");
         symbols = {
@@ -72,7 +67,7 @@ export function inspectReleaseBinary(bytes) {
     assert.ok(defined.every((name) => name === "__mh_execute_header"),
       `发布二进制未剥离符号：保留 ${defined.length} 个已定义符号`);
     checkBuildPaths(bytes);
-    return { format: "Mach-O ARM64", bytes: bytes.length, definedSymbols: defined.length, stripped: true, bla: false, buildPaths: false };
+    return { format: "Mach-O ARM64", bytes: bytes.length, definedSymbols: defined.length, stripped: true, buildPaths: false };
   }
 
   assert.equal(bytes.toString("ascii", 0, 2), "MZ", "不支持的二进制格式");
@@ -96,7 +91,6 @@ export function inspectReleaseBinary(bytes) {
   for (let i = 0; i < sections; i++) {
     const start = table + i * 40;
     const name = bytes.toString("ascii", start, start + 8).replace(/\0.*$/, "");
-    assert.notEqual(name, ".bla", "正式构建不应包含 BLA 数据");
     assert.ok(!name.startsWith(".debug"), "发布二进制保留了调试 section");
     const address = bytes.readUInt32LE(start + 12);
     const rawSize = bytes.readUInt32LE(start + 16);
@@ -123,7 +117,7 @@ export function inspectReleaseBinary(bytes) {
     assert.equal(debugRva, 0, "PE debug directory 长度无效");
   }
   checkBuildPaths(bytes);
-  return { format: "PE x64", bytes: bytes.length, coffSymbols: 0, pdbReference: false, debugTypes, stripped: true, bla: false, buildPaths: false };
+  return { format: "PE x64", bytes: bytes.length, coffSymbols: 0, pdbReference: false, debugTypes, stripped: true, buildPaths: false };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

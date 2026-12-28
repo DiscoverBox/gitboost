@@ -140,16 +140,24 @@ cargo build --locked --release
 
 ### 测试命令
 
+`npm run test:all` 串行运行主包 Rust 测试和 Node.js 脚本测试。核心库 FFI、Python、联网和安装验证需要单独运行。
+
 | 命令 | 作用 |
 | --- | --- |
-| `cargo test --locked` | 业务核心、桌面交互、输入法、窗口布局和配置恢复 |
-| `cargo test --locked --bin GitBoost` | 只测桌面界面 |
+| `cargo test --locked` | 主包的业务逻辑、Git 配置恢复、CLI 和桌面交互，跳过标记为 `ignored` 的测试 |
+| `cargo test --locked --bin GitBoost` | 桌面交互、输入法事件和布局。设置环境变量 `GITBOOST_SCREENSHOTS=iced-screens` 可导出界面截图 |
+| `cargo test --locked -p gitboost-core --features ffi` | 单独测试核心库的导出接口 |
+| `npm run test:scripts` | 使用 Node.js 22 及以上版本测试清理、版本、发布、镜像、缓存和二进制检查脚本 |
 | `cargo build --locked --bin gitboost-cli` | 构建控制台程序，默认启动目标仍为桌面端 |
-| `GITBOOST_TEST_CLI="$PWD/target/debug/gitboost-cli" python3 scripts/desktop/test_smart_clone.py` | 在 macOS 或 Linux 用临时 HOME、测试证书和本机 Git Smart HTTP 验证低速及换线 |
-| `cargo test --locked --lib -- --ignored --nocapture --test-threads=1` | 使用真实系统节点和公开仓库的联网测试 |
-| `node --test scripts/*.test.mjs` | 版本、发布和镜像脚本测试，使用 Node.js 22 以上版本 |
+| `GITBOOST_TEST_CLI="$PWD/target/debug/gitboost-cli" python3 scripts/desktop/test_smart_clone.py` | 在 macOS 或 Linux 使用临时 HOME、OpenSSL 和本机 Git Smart HTTP 验证低速、换线和取消 |
+| `python3 -m unittest discover -s scripts/desktop -v` | 桌面测量、智能克隆、核心库校验和打包工具测试。依赖见 [Native builds](.github/workflows/native-builds.yml) 的 Python 安装步骤 |
+| `npm run test:integration` | 使用隔离的 Git 配置串行运行主库联网测试，需要 Git LFS、真实系统节点和公开仓库访问权限 |
 
-联网测试需要 Git LFS，会使用隔离的临时 Git 全局配置。
+查看 Python 输出中的 `skipped`。智能克隆实测需要在 macOS 或 Linux 上设置 `GITBOOST_TEST_CLI`，LFS 用例还需要 `git-lfs`。保护版加载测试需要将 `GITBOOST_TEST_CLI` 指向已安装的保护版 CLI，并设置 `PROTECTED_CORE=true`。
+
+[常规 CI](.github/workflows/ci.yml) 在 macOS 和 Windows 运行主包、核心库 FFI 和 Node.js 测试。Windows 还会[启动两个进程验证托盘唤醒](scripts/test-windows-relaunch.ps1)。定时或手动触发 CI 才会追加主库联网测试。
+
+Native builds 的 `live` 选项会让 [trial.py](scripts/desktop/trial.py) 调用 [live_profile.rs](tests/live_profile.rs) 准备独立配置。这个安装版测试不在 `npm run test:integration` 的范围内。
 
 ### 构建安装包
 
@@ -199,8 +207,6 @@ macOS 和 Windows 的 Release 构建启用 Thin LTO，每个 crate 使用一个�
 自动构建检查安装后的桌面端和命令行程序。发现当前工作区、常见用户目录或 Cargo 依赖缓存的路径前缀时，检查失败。相对源码路径和 Rust 标准库的虚拟路径可以保留。macOS 仅保留必要的 Mach-O header 符号，Windows 不得携带 COFF 符号表或 CodeView/PDB 引用。这些构建选项不会混淆业务代码或隐藏内嵌密钥。
 
 工作流生成的安装包位于 `GitBoost-macos-arm64` 和 `GitBoost-windows-x64`，二进制检查报告、界面截图及桌面测试记录位于 `checks-*`，保留 7 天。发布工作流仅在两个平台都验证通过后创建发布草稿。
-
-历史版本的[二进制保护对照](docs/protection-audit.md)和[LLVM 实验](docs/ollvm-audit.md)仅作存档，不参与当前构建或发布。
 
 ### 版本管理与发布
 
