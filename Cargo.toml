@@ -1,6 +1,6 @@
 [package]
 name = "gitboost"
-version = "0.4.2"
+version = "0.4.3"
 description = "A local GitHub HTTPS read accelerator for macOS and Windows"
 license = "GPL-3.0-only"
 edition = "2024"
