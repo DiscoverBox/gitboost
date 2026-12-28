@@ -137,6 +137,32 @@ def scroll_settings(pid):
         time.sleep(.12)
 
 
+def drag_settings_scrollbar(pid):
+    # A window reopened from the status item may not receive a wheel event.
+    # Reactivate it, then drag the five-point scroll thumb to the bottom.
+    app = application(pid)
+    app.hide()
+    time.sleep(.7)
+    app.unhide()
+    focus(pid)
+    if not foreground(pid):
+        raise RuntimeError('settings window is not in the foreground')
+    b = visible(pid)[0]
+    x = b['X'] + b['Width'] - 3
+    y = b['Y'] + 150
+    end = b['Y'] + b['Height'] - 60
+    def post(kind, position):
+        q.CGEventPost(q.kCGHIDEventTap, q.CGEventCreateMouseEvent(None, kind, (x, position), 0))
+        time.sleep(.1)
+    post(q.kCGEventMouseMoved, y)
+    post(q.kCGEventLeftMouseDown, y)
+    try:
+        for step in range(1, 11):
+            post(q.kCGEventLeftMouseDragged, y + (end - y) * step / 10)
+    finally:
+        post(q.kCGEventLeftMouseUp, end)
+
+
 def focus(pid):
     # A newly relaunched process can own a Quartz window before AppKit
     # registers its NSRunningApplication. Pump the native run loop until ready.
