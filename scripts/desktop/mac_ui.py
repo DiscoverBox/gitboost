@@ -128,11 +128,30 @@ def click(pid, x, y):
 
 
 def scroll_settings(pid):
-    click(pid, 400, 205)
-    bounds = visible(pid)[0]
+    # A floating window can intercept the wheel even when GitBoost is the
+    # frontmost layer-zero window. Hover over an exposed part of the pane.
+    b = visible(pid)[0]
+    stack = q.CGWindowListCopyWindowInfo(q.kCGWindowListOptionOnScreenOnly, q.kCGNullWindowID)
+
+    def exposed(px, py):
+        for w in stack:
+            r = w['kCGWindowBounds']
+            if (w.get('kCGWindowAlpha', 1) > 0
+                    and r['X'] <= px < r['X'] + r['Width'] and r['Y'] <= py < r['Y'] + r['Height']):
+                return w['kCGWindowOwnerPID'] == pid and main_window(w['kCGWindowLayer'], r)
+        return False
+
+    for x, y in ((.6, .57), (.7, .75), (.4, .3)):
+        point = (b['X'] + round(b['Width'] * x), b['Y'] + round(b['Height'] * y))
+        if exposed(*point):
+            break
+    else:
+        raise RuntimeError('settings pane is obstructed')
+    q.CGEventPost(q.kCGHIDEventTap, q.CGEventCreateMouseEvent(None, q.kCGEventMouseMoved, point, 0))
+    time.sleep(.4)
     for _ in range(5):
         event = q.CGEventCreateScrollWheelEvent(None, q.kCGScrollEventUnitPixel, 1, -150)
-        q.CGEventSetLocation(event, (bounds['X'] + 400, bounds['Y'] + 205))
+        q.CGEventSetLocation(event, point)
         q.CGEventPost(q.kCGHIDEventTap, event)
         time.sleep(.12)
 

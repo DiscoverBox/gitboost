@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import psutil
 
@@ -32,6 +33,26 @@ class Measurements(unittest.TestCase):
             self.assertIsNone(trial.manage_button(image, 1024))
             blue(962, 361)
             self.assertEqual(trial.manage_button(image, 1024), (962, 390 if trial.WIN else 361))
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'requires Quartz')
+    def test_scroll_avoids_floating_windows_without_clicking(self):
+        window = dict(kCGWindowOwnerPID=42, kCGWindowLayer=0,
+                      kCGWindowBounds=dict(X=10, Y=25, Width=1000, Height=700))
+        overlay = dict(kCGWindowOwnerPID=7, kCGWindowLayer=8,
+                       kCGWindowBounds=dict(X=300, Y=150, Width=400, Height=300))
+        with patch.object(mac_ui, 'q') as quartz, patch.object(mac_ui.time, 'sleep'):
+            quartz.CGWindowListCopyWindowInfo.return_value = [overlay, window]
+            mac_ui.scroll_settings(42)
+            point = (710, 550)
+            quartz.CGEventCreateMouseEvent.assert_called_once_with(None, quartz.kCGEventMouseMoved, point, 0)
+            self.assertGreater(quartz.CGEventSetLocation.call_count, 0)
+            for event in quartz.CGEventSetLocation.call_args_list:
+                self.assertEqual(event.args[1], point)
+            overlay['kCGWindowBounds'] = window['kCGWindowBounds']
+            quartz.CGEventPost.reset_mock()
+            with self.assertRaisesRegex(RuntimeError, 'obstructed'):
+                mac_ui.scroll_settings(42)
+            quartz.CGEventPost.assert_not_called()
 
     def test_live_profile_does_not_inherit_checkout_config(self):
         env = dict(os.environ, GIT_DIR='checkout', GIT_CONFIG_COUNT='2',

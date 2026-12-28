@@ -152,6 +152,10 @@ def open_node_editor(ui, pid):
     ui.click(pid, 60, 329)
     time.sleep(1)
     tag = 'GitBoost-settings' if os.getenv('PROTECTED_CORE') else 'Input-settings'
+    if not WIN:
+        ui.capture(pid, tag + '-top')
+        with Image.open(ROOT / (tag + '-top.png')) as image:
+            assert manage_button(image.convert('RGB'), ui.logical_width(pid)) is None, 'expected settings at top'
     for _ in range(3):
         ui.scroll_settings(pid)
         time.sleep(1)
@@ -225,23 +229,9 @@ def exercise(profile, result):
         compare.wait_for(lambda: compare.check(proc, True), 'recovered main window')
         time.sleep(2)
         try:
-            try:
-                result['ime'] = pinyin(proc.pid, nodes)
-            except TimeoutError as error:
-                if WIN:
-                    raise
-                # Separate a missed scroll in the recovered status-item window
-                # from IME support. Keep the evidence and reuse the same profile.
-                result['recoveredEditorError'] = str(error)
-                print('Recovered window:', error, 'Retrying IME on foreground launch.', flush=True)
-                compare.screen(proc.pid, 'GitBoost-recovered-settings')
-                compare.stop(proc)
-                proc = psutil.Popen([str(compare.executable()), '--isolated'],
-                                    env=environment(profile), cwd=profile)
-                compare.wait_for(lambda: compare.check(proc, True), 'foreground relaunch', 25)
-                time.sleep(2)
-                assert preferences(settings) == before
-                result['ime'] = pinyin(proc.pid, nodes)
+            # Exercise the recovered window itself. Relaunching here would mask
+            # a failure to scroll or edit in the original process.
+            result['ime'] = pinyin(proc.pid, nodes)
         except Exception as error:
             result['ime'] = dict(status='unverified', error=type(error).__name__)
             print('IME trial could not finish:', error)
