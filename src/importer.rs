@@ -98,29 +98,18 @@ mod tests {
             normalize_repository_url("https://github.com/openai/codex/issues").unwrap_err(),
             "仓库地址必须是 github.com/owner/repository"
         );
-        assert!(normalize_repository_url("git@github.com:anthropics/skills.git").is_err());
-        assert!(normalize_repository_url("other.example/anthropics/skills.git").is_err());
+        assert_eq!(
+            normalize_repository_url("https://github.com:443/owner/repo.name").unwrap(),
+            "https://github.com/owner/repo.name.git"
+        );
+        assert_eq!(
+            normalize_repository_url("  org-1/repo_1/  ").unwrap(),
+            "https://github.com/org-1/repo_1.git"
+        );
     }
 
     #[test]
-    fn repository_parser_preserves_boundary_behavior_through_function_pointer() {
-        // Call the emitted function even in optimized builds used by the LLVM experiment.
-        let parse =
-            std::hint::black_box(normalize_repository_url as fn(&str) -> Result<String, String>);
-        for number in 0..256 {
-            let repository = format!("org-{number}/repo_{number}");
-            let expected = format!("https://github.com/{repository}.git");
-            for prefix in ["", "github.com/", "https://github.com/"] {
-                for suffix in ["", ".git", "/"] {
-                    let input = format!("  {prefix}{repository}{suffix}  ");
-                    assert_eq!(parse(&input).unwrap(), expected, "{input}");
-                }
-            }
-        }
-        assert_eq!(
-            parse("https://github.com:443/owner/repo.name").unwrap(),
-            "https://github.com/owner/repo.name.git"
-        );
+    fn rejects_invalid_repository_addresses() {
         for input in [
             "",
             "   ",
@@ -129,6 +118,7 @@ mod tests {
             "owner/repo/extra",
             "owner/",
             "http://github.com/owner/repo",
+            "other.example/anthropics/skills.git",
             "https://other.example/owner/repo",
             "https://github.com:8443/owner/repo",
             "https://user:token@github.com/owner/repo",
@@ -143,7 +133,10 @@ mod tests {
             "ssh://git@github.com/owner/repo",
             "git@github.com:owner/repo.git",
         ] {
-            assert!(parse(input).is_err(), "unexpectedly accepted {input:?}");
+            assert!(
+                normalize_repository_url(input).is_err(),
+                "unexpectedly accepted {input:?}"
+            );
         }
     }
 }

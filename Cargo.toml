@@ -24,7 +24,6 @@ codegen-units = 1
 [workspace]
 members = ["crates/gitboost-core"]
 default-members = ["."]
-exclude = ["scripts/obfuscate"]
 
 [features]
 default = ["protected-core"]
