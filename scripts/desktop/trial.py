@@ -32,6 +32,8 @@ def prepare(profile, target):
                str(ROOT / 'Cargo.toml'), '--test', 'live_profile']
     if target:
         command.extend(['--target', target])
+    if os.getenv('PROTECTED_CORE') == 'false':
+        command.append('--no-default-features')
     return subprocess.run(command + ['--', '--ignored', '--nocapture'], cwd=ROOT,
                           env=environment(profile), timeout=600).returncode == 0
 
@@ -125,14 +127,52 @@ def launch(profile):
         raise
 
 
-def pinyin(pid, nodes):
-    ui = compare.ui
+def manage_button(screen, width):
+    # The trial profile contains one custom node. Look for the blue Manage
+    # link next to Test below the settings switches, not the Save button.
+    inset = 22 if width <= 948 else 34 if width <= 1080 else 54
+    scale = screen.width / width
+    x = width - inset - 28
+
+    def link_at(center, y):
+        span = range(round((center - 12) * scale), round((center + 12) * scale))
+        pixels = (screen.getpixel((column, y)) for column in span)
+        return sum(r < 125 and b > 170 and b - g > 50 and g - r > 30 for r, g, b in pixels) >= 2
+
+    rows = [y for y in range(screen.height // 3, screen.height - round(290 * scale))
+            if link_at(x, y) and link_at(x - 44, y)]
+    if len(rows) >= 5:
+        return x, round((rows[0] + rows[-1]) / (2 * scale)) + (29 if WIN else 0)
+    return None
+
+
+def open_node_editor(ui, pid):
+    from PIL import Image
     ui.focus(pid)
     ui.click(pid, 60, 329)
     time.sleep(1)
-    width = ui.logical_width(pid)
-    inset = 22 if width <= 948 else 34 if width <= 1080 else 54
-    ui.click(pid, -inset - 28, 590)
+    tag = 'GitBoost-settings' if os.getenv('PROTECTED_CORE') else 'Input-settings'
+
+    def locate(name):
+        ui.capture(pid, name)
+        with Image.open(ROOT / (name + '.png')) as image:
+            return manage_button(image.convert('RGB'), ui.logical_width(pid))
+
+    if not WIN:
+        assert locate(tag + '-top') is None, 'expected node links below the viewport'
+    for _ in range(3):
+        ui.scroll_settings(pid)
+        time.sleep(1)
+        button = locate(tag)
+        if button:
+            ui.click(pid, *button)
+            return
+    raise TimeoutError('Manage link not visible after scrolling settings')
+
+
+def pinyin(pid, nodes):
+    ui = compare.ui
+    open_node_editor(ui, pid)
 
     def capture(stage):
         time.sleep(1)
@@ -191,6 +231,8 @@ def exercise(profile, result):
         compare.wait_for(lambda: compare.check(proc, True), 'recovered main window')
         time.sleep(2)
         try:
+            # Exercise the recovered window itself. Relaunching here would mask
+            # a failure to scroll or edit in the original process.
             result['ime'] = pinyin(proc.pid, nodes)
         except Exception as error:
             result['ime'] = dict(status='unverified', error=type(error).__name__)

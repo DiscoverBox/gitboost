@@ -6,7 +6,7 @@ on:
       protected_core:
         type: boolean
         description: Use the pinned VMProtect libraries
-        default: false
+        default: true
       soak:
         type: boolean
         description: Check tray and memory for two hours
@@ -53,7 +53,7 @@ jobs:
     timeout-minutes: ${{ inputs.soak && 210 || 85 }}
     env:
       MACOSX_DEPLOYMENT_TARGET: '12.0'
-      PROTECTED_CORE: ${{ inputs.protected_core || (github.event_name != 'workflow_dispatch' && vars.GITBOOST_PROTECTED_CORE == 'true') }}
+      PROTECTED_CORE: ${{ github.event_name != 'workflow_dispatch' || inputs.protected_core }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -95,7 +95,7 @@ jobs:
         if: env.PROTECTED_CORE == 'true'
         run: python scripts/desktop/protected_core.py fetch ${{ matrix.target }}
       - name: Build and verify a native installation
-        run: python -u scripts/desktop/package.py install ${{ env.PROTECTED_CORE == 'true' && '--protected-core' || '' }}
+        run: python -u scripts/desktop/package.py install ${{ env.PROTECTED_CORE == 'false' && '--source-core' || '' }}
       - name: Check installed release binary
         shell: bash
         run: |
@@ -111,7 +111,7 @@ jobs:
           if [ "$PROTECTED_CORE" = "true" ]; then
             python scripts/desktop/protected_core.py test ${{ matrix.target }}
           else
-            cargo test --release --locked --target ${{ matrix.target }}
+            cargo test --release --locked --no-default-features --target ${{ matrix.target }}
           fi
           python -m unittest discover -s scripts/desktop
       - name: Check first activation, delayed health checks and normal exit

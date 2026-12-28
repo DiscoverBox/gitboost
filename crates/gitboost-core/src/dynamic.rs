@@ -19,6 +19,24 @@ static CORE: OnceLock<Result<Core, String>> = OnceLock::new();
 fn library_path(exe: &Path) -> PathBuf {
     let dir = exe.parent().expect("absolute executable path");
     let filename = libloading::library_filename("gitboost_core");
+    // Cargo 1.101 runs each test from build/gitboost/<hash>/out/<name>-<hash>.
+    // Only that exact layout shares the library staged beside the application.
+    if dir.ends_with("out")
+        && let Some(unit) = dir.parent()
+        && let Some(package) = unit.parent()
+        && package.ends_with("build/gitboost")
+        && let Some(hash) = unit.file_name().and_then(|s| s.to_str())
+        && hash.len() == 16
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        && exe
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.rsplit_once('-'))
+            .is_some_and(|(_, suffix)| suffix == hash)
+        && let Some(profile) = package.ancestors().nth(2)
+    {
+        return profile.join(filename);
+    }
     #[cfg(target_os = "macos")]
     if dir.ends_with("Contents/MacOS") || dir.ends_with("Contents/Helpers") {
         return dir.parent().unwrap().join("Frameworks").join(filename);
@@ -130,5 +148,22 @@ pub fn health_score(failures: u32, attempts: u32, successes: u32, median: Option
             median.is_some().into(),
             median.unwrap_or(0),
         )
+    }
+}
+
+#[test]
+fn cargo_tests_use_the_profile_library_only_for_matching_unit_paths() {
+    let name = libloading::library_filename("gitboost_core");
+    let profile = Path::new("target/custom/debug");
+    let out = profile.join("build/gitboost/cb5a5998b1ca2e78/out");
+    for stem in ["gitboost", "GitBoost", "gitboost_cli", "live_profile"] {
+        let exe = out.join(format!(
+            "{stem}-cb5a5998b1ca2e78{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        assert_eq!(library_path(&exe), profile.join(&name));
+    }
+    for other in ["GitBoost", "gitboost-0123456789abcdef", "gitboost-cli"] {
+        assert_eq!(library_path(&out.join(other)), out.join(&name));
     }
 }

@@ -127,6 +127,24 @@ def click(pid, x, y):
     raise RuntimeError(f'point outside desktop: {px}, {py} in {b}')
 
 
+def scroll_settings(pid):
+    # The old upper-left target can receive CursorLeft instead of a wheel
+    # event after the desktop checks. Hover inside the settings pane without
+    # clicking a control. The caller verifies that the node links appear.
+    if not foreground(pid):
+        raise RuntimeError('settings window is not in the foreground')
+    b = visible(pid)[0]
+    point = (b['X'] + round(b['Width'] * .6), b['Y'] + round(b['Height'] * .57))
+    q.CGEventPost(q.kCGHIDEventTap, q.CGEventCreateMouseEvent(None, q.kCGEventMouseMoved, point, 0))
+    time.sleep(.4)
+    for _ in range(5):
+        event = q.CGEventCreateScrollWheelEvent(None, q.kCGScrollEventUnitPixel, 1, -150)
+        q.CGEventSetFlags(event, 0)
+        q.CGEventSetLocation(event, point)
+        q.CGEventPost(q.kCGHIDEventTap, event)
+        time.sleep(.12)
+
+
 def focus(pid):
     # A newly relaunched process can own a Quartz window before AppKit
     # registers its NSRunningApplication. Pump the native run loop until ready.

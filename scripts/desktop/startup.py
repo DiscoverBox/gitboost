@@ -99,8 +99,10 @@ def exercise(profile, work, hold):
         else:
             ui.click(pid, *button)
             compare.wait_for(lambda: state('settings')['consentAcknowledgedAt'], 'consent', 20)
-            compare.wait_for(lambda: state('settings')['accelerationEnabled'], 'first activation', 240)
-            assert state('health') and resolve().startswith('http://127.0.0.1:')
+            # The settings write precedes Git include registration. Wait for
+            # the effective route as well, within the same activation deadline.
+            compare.wait_for(lambda: state('settings')['accelerationEnabled'] and state('health')
+                             and resolve().startswith('http://127.0.0.1:'), 'first activation', 240)
             print('Cold activation completed with', len(state('health')), 'real probes')
             time.sleep(2)
             ui.click(pid, 60, 134 + 39 * 4)

@@ -107,6 +107,11 @@ def click(pid, x, y):
     ui.mouse_event(4, 0, 0, 0, 0)
 
 
+def scroll_settings(pid):
+    click(pid, 400, 205)
+    ui.mouse_event(0x0800, 0, 0, -120 * 20, 0)  # MOUSEEVENTF_WHEEL
+
+
 def startup(name):
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run_key) as key:

@@ -17,7 +17,7 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = ROOT / 'packages'
 WIN = sys.platform == 'win32'
-PROTECTED = False
+PROTECTED = True
 APP = 'GitBoost.app'
 BINARY = 'GitBoost'
 CLI = 'gitboost-cli'
@@ -215,17 +215,15 @@ def build():
     os.chdir(ROOT)
     target = 'x86_64-pc-windows-msvc' if WIN else 'aarch64-apple-darwin'
     os.environ.setdefault('MACOSX_DEPLOYMENT_TARGET', '12.0')
-    features = []
+    features = [] if PROTECTED else ['--no-default-features']
     if PROTECTED:
         import protected_core
         library = protected_core.prepare(target)
-        features = ['--features', 'protected-core']
     run('cargo', 'build', '--locked', '--release', '--target', target, '--bins', *features)
     native = ROOT / 'native'
     native.mkdir(exist_ok=True)
     if PROTECTED:
         shutil.copy2(library, native)
-        shutil.copy2(library, ROOT / 'target' / target / 'release')
     for name in (BINARY, CLI):
         filename = name + ('.exe' if WIN else '')
         source = ROOT / 'target' / target / 'release' / filename
@@ -355,9 +353,10 @@ def uninstall(exe):
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] in (['build', '--protected-core'], ['install', '--protected-core']):
-        sys.argv.pop()
-        PROTECTED = True
+    if len(sys.argv) == 3 and sys.argv[1] in ('build', 'install') and sys.argv[2] in (
+            '--protected-core', '--source-core'):
+        PROTECTED = sys.argv.pop() == '--protected-core'
+    if PROTECTED:
         MAC_BINARIES += ('Contents/Frameworks/libgitboost_core.dylib',)
         WIN_BINARIES += ('gitboost_core.dll',)
     if sys.argv[1:] == ['build']:

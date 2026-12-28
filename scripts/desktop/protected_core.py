@@ -1,4 +1,4 @@
-"""Produce a protected core on the Mac, or consume one pinned release in CI."""
+"""Produce a protected core on the Mac or verify the pinned library for native builds."""
 import argparse
 import ctypes
 import hashlib
@@ -123,12 +123,14 @@ def produce(target):
     print(STAGE / name, hashlib.sha256((STAGE / name).read_bytes()).hexdigest(), source_hash())
 
 
-def prepare(target, download=False):
+def prepare(target, download=None):
     manifest = json.loads(MANIFEST.read_bytes())
     if manifest['abi'] != 1 or manifest['source_sha256'] != source_hash():
         raise ValueError('Core source or ABI changed. Rebuild and pin both libraries.')
     name = FILES[target]
     path = STAGE / name
+    if download is None:
+        download = not path.exists()
     if download:
         url = f"https://github.com/DiscoverBox/gitboost/releases/download/{manifest['tag']}/{name}"
         with urllib.request.urlopen(url, timeout=90) as response:
@@ -144,7 +146,9 @@ def prepare(target, download=False):
     check_release_strings(name, data)
     if download:
         STAGE.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+        with tempfile.NamedTemporaryFile(dir=STAGE, delete=False) as tmp:
+            tmp.write(data)
+        Path(tmp.name).replace(path)
     if target == vmp.TARGET:
         subprocess.run(['codesign', '--verify', '--strict', path], check=True)
         entrypoints(path, target)
@@ -157,31 +161,33 @@ def prepare(target, download=False):
     return path
 
 
-def test(target):
+def stage(target, out_dir):
+    # The pinned Cargo toolchain uses <profile>/build/gitboost/<hash>/out.
+    if out_dir.name != 'out' or out_dir.parents[1].name != 'gitboost' or out_dir.parents[2].name != 'build':
+        raise ValueError(f'Unexpected Cargo OUT_DIR: {out_dir}')
+    profile = out_dir.parents[3]
     path = prepare(target)
-    args = ['cargo', 'test', '--locked', '--release', '--target', target,
-            '--features', 'protected-core']
-    # Cargo may place each test binary in a different subdirectory.
-    result = subprocess.check_output([*args, '--no-run', '--message-format=json'], cwd=ROOT)
-    dirs = set()
-    for line in result.splitlines():
-        item = json.loads(line)
-        if item.get('executable') and item['profile']['test']:
-            dirs.add(Path(item['executable']).parent)
-    if not dirs:
-        raise RuntimeError('No test binaries found')
-    for directory in dirs:
-        shutil.copy2(path, directory)
-    subprocess.run(args, cwd=ROOT, check=True)
+    for source in (MANIFEST, Path(__file__), Path(vmp.__file__), ROOT / 'crates/gitboost-core', path):
+        print(f'cargo:rerun-if-changed={source}')
+    dest = profile / path.name
+    if not dest.exists() or dest.read_bytes() != path.read_bytes():
+        shutil.copyfile(path, dest)
+    print(f'cargo:rerun-if-changed={dest}')
+
+
+def test(target):
+    subprocess.run(['cargo', 'test', '--locked', '--release', '--target', target], cwd=ROOT, check=True)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['produce', 'fetch', 'test'])
+    parser.add_argument('action', choices=['produce', 'fetch', 'test', 'stage'])
     parser.add_argument('target', choices=FILES)
     args = parser.parse_args()
     if args.action == 'produce':
         produce(args.target)
+    elif args.action == 'stage':
+        stage(args.target, Path(os.environ['OUT_DIR']))
     elif args.action == 'fetch':
         print(prepare(args.target, download=True))
     else:
