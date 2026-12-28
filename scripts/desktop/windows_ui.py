@@ -97,7 +97,8 @@ def click(pid, x, y):
     scale = ui.GetDpiForWindow(handle) / 96
     r = w.RECT()
     ui.GetClientRect(handle, c.byref(r))
-    pt = w.POINT((r.right if x < 0 else 0) + round(x * scale), round((y - 29) * scale))
+    pt = w.POINT((r.right if x < 0 else 0) + round(x * scale),
+                 r.bottom + round(y * scale) if y < 0 else round((y - 29) * scale))
     if not ui.ClientToScreen(handle, c.byref(pt)):
         raise c.WinError()
     ui.SetCursorPos(pt.x, pt.y)

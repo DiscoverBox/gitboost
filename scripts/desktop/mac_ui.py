@@ -115,7 +115,7 @@ def click(pid, x, y):
     # Check the actual frontmost window at the target point before posting.
     b = visible(pid)[0]
     px = b['X'] + (b['Width'] + x if x < 0 else x)
-    py = b['Y'] + y
+    py = b['Y'] + (b['Height'] + y if y < 0 else y)
     for w in q.CGWindowListCopyWindowInfo(q.kCGWindowListOptionOnScreenOnly, q.kCGNullWindowID):
         r = w['kCGWindowBounds']
         if (r['X'] <= px < r['X'] + r['Width'] and r['Y'] <= py < r['Y'] + r['Height']

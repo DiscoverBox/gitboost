@@ -32,6 +32,8 @@ def prepare(profile, target):
                str(ROOT / 'Cargo.toml'), '--test', 'live_profile']
     if target:
         command.extend(['--target', target])
+    if os.getenv('PROTECTED_CORE') == 'true':
+        command.extend(['--features', 'protected-core'])
     return subprocess.run(command + ['--', '--ignored', '--nocapture'], cwd=ROOT,
                           env=environment(profile), timeout=600).returncode == 0
 
@@ -125,14 +127,22 @@ def launch(profile):
         raise
 
 
-def pinyin(pid, nodes):
-    ui = compare.ui
+def open_node_editor(ui, pid):
     ui.focus(pid)
     ui.click(pid, 60, 329)
     time.sleep(1)
+    # The single trial node can sit below the fold. Jump to the bottom of
+    # the settings scrollbar and locate Manage relative to the footer.
+    ui.click(pid, -3, -32)
+    time.sleep(.6)
     width = ui.logical_width(pid)
     inset = 22 if width <= 948 else 34 if width <= 1080 else 54
-    ui.click(pid, -inset - 28, 590)
+    ui.click(pid, -inset - 28, -319)
+
+
+def pinyin(pid, nodes):
+    ui = compare.ui
+    open_node_editor(ui, pid)
 
     def capture(stage):
         time.sleep(1)

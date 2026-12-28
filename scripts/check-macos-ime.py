@@ -115,12 +115,7 @@ def run(tmp):
                     if target is None:
                         raise RuntimeError(f'{app} window has no registered application (pid {pid})')
                     if app == 'Iced':
-                        ui.focus(pid)
-                        ui.click(pid, 60, 329)
-                        time.sleep(1)
-                        width = ui.logical_width(pid)
-                        inset = 22 if width <= 948 else 34 if width <= 1080 else 54
-                        ui.click(pid, -inset - 28, 590)
+                        trial.open_node_editor(ui, pid)
                         time.sleep(1)
                     initial = source()
                     method = 'preselected'
