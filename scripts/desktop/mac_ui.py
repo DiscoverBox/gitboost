@@ -127,6 +127,12 @@ def click(pid, x, y):
     raise RuntimeError(f'point outside desktop: {px}, {py} in {b}')
 
 
+def scroll_settings(pid):
+    click(pid, 400, 205)
+    event = q.CGEventCreateScrollWheelEvent(None, q.kCGScrollEventUnitPixel, 1, -800)
+    q.CGEventPost(q.kCGHIDEventTap, event)
+
+
 def focus(pid):
     # A newly relaunched process can own a Quartz window before AppKit
     # registers its NSRunningApplication. Pump the native run loop until ready.

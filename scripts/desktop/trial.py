@@ -133,8 +133,8 @@ def open_node_editor(ui, pid):
     time.sleep(1)
     # The single trial node can sit below the fold. Jump to the bottom of
     # the settings scrollbar and locate Manage relative to the footer.
-    ui.click(pid, -3, -32)
-    time.sleep(.6)
+    ui.scroll_settings(pid)
+    time.sleep(1)
     width = ui.logical_width(pid)
     inset = 22 if width <= 948 else 34 if width <= 1080 else 54
     ui.click(pid, -inset - 28, -319)
