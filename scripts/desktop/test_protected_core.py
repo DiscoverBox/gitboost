@@ -39,6 +39,22 @@ class CoreTests(unittest.TestCase):
                     prepare.assert_called_once_with(target)
                 self.assertEqual((profile / name).read_bytes(), library.read_bytes())
 
+    @unittest.skipUnless(os.name == 'posix', 'requires Unix file permissions')
+    def test_mac_package_rejects_owner_only_core_even_when_bytes_match(self):
+        name = core.FILES[core.vmp.TARGET]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(package, 'MAC_BINARIES', (name,)), \
+                patch.object(package, 'run'):
+            source = Path(tmp)
+            payload = source / 'payload'
+            payload.mkdir()
+            (source / name).write_bytes(b'core')
+            (source / name).chmod(0o600)
+            shutil.copy2(source / name, payload)
+            with self.assertRaisesRegex(ValueError, 'not readable by other users'):
+                package.compare_mac_apps(source, payload)
+            (payload / name).chmod(0o644)
+            package.compare_mac_apps(source, payload)
+
     def test_default_fetch_checks_digest_before_caching_and_never_replaces_bad_cache(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(core, 'STAGE', Path(tmp)), \
                 patch.object(core.urllib.request, 'urlopen') as fetch, patch.object(core.ctypes, 'CDLL') as load:

@@ -111,6 +111,9 @@ def build_pkg(source, info, pkg):
 def compare_mac_apps(source, other):
     for filename in MAC_BINARIES:
         assert filecmp.cmp(source / filename, other / filename, shallow=False), filename
+        # A system-wide PKG installs as root, unlike the user running these checks.
+        if not (other / filename).stat().st_mode & 0o004:
+            raise ValueError(f'{filename}: not readable by other users')
     run('codesign', '--verify', '--deep', '--strict', other)
 
 
@@ -135,7 +138,9 @@ def build_mac(version):
         (contents / 'Helpers').mkdir()
         if PROTECTED:
             (contents / 'Frameworks').mkdir()
-            shutil.copy2(ROOT / 'native/libgitboost_core.dylib', contents / 'Frameworks')
+            core = contents / 'Frameworks/libgitboost_core.dylib'
+            shutil.copy2(ROOT / 'native' / core.name, core)
+            core.chmod(0o644)
         helper = contents / 'Helpers' / CLI
         shutil.copy2(ROOT / 'native' / CLI, helper)
         run('codesign', '--force', '--sign', '-', helper)
