@@ -1,6 +1,6 @@
 [package]
 name = "gitboost"
-version = "0.5.0"
+version = "0.5.1"
 description = "A local GitHub HTTPS read accelerator for macOS and Windows"
 license = "GPL-3.0-only"
 edition = "2024"
@@ -75,7 +75,7 @@ iced = { version = "0.14", default-features = false, features = ["advanced"] }
 block2 = "0.6"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSNotification", "NSString", "NSOperation", "block2"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSResponder"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSResponder", "NSRunningApplication"] }
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"

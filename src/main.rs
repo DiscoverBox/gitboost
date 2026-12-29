@@ -586,6 +586,21 @@ impl App {
         self.show_window(false)
     }
 
+    #[cfg(target_os = "macos")]
+    fn sync_dock_visibility(&self) {
+        use objc2_app_kit::{NSApp, NSApplicationActivationPolicy as Policy};
+
+        let app = NSApp(objc2::MainThreadMarker::new().expect("AppKit event thread"));
+        let policy = if self.window.is_some() || self.settings_window.is_some() {
+            Policy::Regular
+        } else {
+            Policy::Accessory
+        };
+        if app.activationPolicy() != policy {
+            app.setActivationPolicy(policy);
+        }
+    }
+
     fn show_window(&mut self, settings: bool) -> Task<Message> {
         let slot = if settings {
             &mut self.settings_window
@@ -640,6 +655,11 @@ impl App {
             ..Default::default()
         });
         *slot = Some(id);
+        // Restore regular activation before AppKit orders the new window front.
+        #[cfg(target_os = "macos")]
+        if self.tray.is_some() {
+            self.sync_dock_visibility();
+        }
         if self.notice.is_some() && self.notice_window.is_none() {
             self.notice_window = Some(id);
         }
@@ -1009,7 +1029,10 @@ impl App {
                             if let Some(s) = &self.snapshot {
                                 t.refresh(s);
                             }
-                            self.tray = Some(t)
+                            self.tray = Some(t);
+                            // Background startup creates only the menu bar item.
+                            #[cfg(target_os = "macos")]
+                            self.sync_dock_visibility();
                         }
                         Err(e) => {
                             return Task::batch([
@@ -1085,6 +1108,8 @@ impl App {
                 }
                 #[cfg(any(windows, target_os = "macos"))]
                 if self.tray.is_some() {
+                    #[cfg(target_os = "macos")]
+                    self.sync_dock_visibility();
                     #[cfg(target_os = "macos")]
                     return Task::perform(
                         async { tokio::time::sleep(Duration::from_millis(650)).await },

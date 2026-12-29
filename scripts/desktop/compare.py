@@ -192,16 +192,19 @@ def check_desktop(report):
         report['desktop'] = ui.diagnosis(pid)
         wait_for(lambda: ui.tray(pid), 'tray icon')
         report['tray'] = True
+        if not WIN:
+            assert ui.application(pid).activationPolicy() == ui.AppKit.NSApplicationActivationPolicyAccessory
         for cycle in range(1, 11):
             if not WIN and cycle in (1, 2):
-                # LaunchServices sends the same reopen event as a Dock click.
-                # Exercise both background startup and closing the last window.
+                # Finder must still reopen the app when it has no Dock icon.
                 subprocess.run(['open', exe.parents[2]], check=True, timeout=10)
-                wait_for(lambda: check(proc, True) and ui.foreground(pid), 'Dock reopen')
+                wait_for(lambda: check(proc, True) and ui.foreground(pid), 'Finder reopen')
             else:
                 ui.tray_click(pid)
                 wait_for(lambda: check(proc, True), 'main window')
             time.sleep(2)
+            if not WIN:
+                assert ui.application(pid).activationPolicy() == ui.AppKit.NSApplicationActivationPolicyRegular
             if cycle in (1, 10):
                 measure(proc, report, f'open{cycle}')
                 screen(pid, name + ('-first' if cycle == 1 else '-last'))
@@ -209,6 +212,8 @@ def check_desktop(report):
             wait_for(lambda: check(proc, False), 'close to tray')
             time.sleep(1)
             assert ui.tray(pid), 'tray disappeared'
+            if not WIN:
+                assert ui.application(pid).activationPolicy() == ui.AppKit.NSApplicationActivationPolicyAccessory
             report['cycles'] = cycle
             if cycle in (1, 5, 10):
                 measure(proc, report, f'closed{cycle}')
