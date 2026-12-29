@@ -14,9 +14,16 @@ import protected_core as core
 
 
 class CoreTests(unittest.TestCase):
+    def test_abi_and_export_list_match_the_ffi_source(self):
+        import re
+        source = (core.ROOT / 'crates/gitboost-core/src/ffi.rs').read_text(encoding='utf-8')
+        self.assertEqual(core.ABI, 2)
+        self.assertEqual(len(core.EXPORTS), 14)
+        self.assertEqual(set(re.findall(r'extern "C" fn (gb_\w+)\(', source)), core.EXPORTS)
+
     def test_native_build_defaults_and_cargo_staging(self):
         import tomllib
-        features = tomllib.loads((core.ROOT / 'Cargo.toml').read_text())['features']
+        features = tomllib.loads((core.ROOT / 'Cargo.toml').read_text(encoding='utf-8'))['features']
         self.assertIn('protected-core', features['default'])
         self.assertTrue(package.PROTECTED)
         for target, name in core.FILES.items():
@@ -35,16 +42,21 @@ class CoreTests(unittest.TestCase):
     def test_default_fetch_checks_digest_before_caching_and_never_replaces_bad_cache(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(core, 'STAGE', Path(tmp)), \
                 patch.object(core.urllib.request, 'urlopen') as fetch, patch.object(core.ctypes, 'CDLL') as load:
-            fetch.return_value.__enter__.return_value.read.return_value = b'invalid'
-            with self.assertRaisesRegex(ValueError, 'SHA-256'):
-                core.prepare(core.WINDOWS)
-            path = core.STAGE / core.FILES[core.WINDOWS]
-            self.assertFalse(path.exists())
-            path.write_bytes(b'bad cache')
-            with self.assertRaisesRegex(ValueError, 'SHA-256'):
-                core.prepare(core.WINDOWS)
-            fetch.assert_called_once()
-            load.assert_not_called()
+            pin = dict(tag='test', abi=2, source_sha256=core.source_hash(),
+                       sha256={core.FILES[core.WINDOWS]: 'wrong'})
+            manifest = Path(tmp) / 'manifest.json'
+            manifest.write_text(json.dumps(pin))
+            with patch.object(core, 'MANIFEST', manifest):
+                fetch.return_value.__enter__.return_value.read.return_value = b'invalid'
+                with self.assertRaisesRegex(ValueError, 'SHA-256'):
+                    core.prepare(core.WINDOWS)
+                path = core.STAGE / core.FILES[core.WINDOWS]
+                self.assertFalse(path.exists())
+                path.write_bytes(b'bad cache')
+                with self.assertRaisesRegex(ValueError, 'SHA-256'):
+                    core.prepare(core.WINDOWS)
+                fetch.assert_called_once()
+                load.assert_not_called()
 
     def test_rejects_release_strings_in_both_encodings(self):
         package.check_release_strings('GitBoost', '恢复 Git 配置'.encode())
@@ -62,7 +74,7 @@ class CoreTests(unittest.TestCase):
                 patch.object(core.ctypes, 'CDLL') as load:
             name = core.FILES[core.WINDOWS]
             (core.STAGE / name).write_bytes(b'bad')
-            pin = dict(abi=1, source_sha256='old', sha256={name: 'old'})
+            pin = dict(abi=2, source_sha256='old', sha256={name: 'old'})
             for error in ['source', 'SHA-256', 'Expected PE']:
                 core.MANIFEST.write_text(json.dumps(pin))
                 with self.assertRaisesRegex(ValueError, error):
@@ -102,9 +114,12 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(subprocess.check_output([cli, '--version'], cwd=root, env=env),
                              subprocess.check_output(['git', '--version'], cwd=root, env=env))
             name = core.FILES[core.WINDOWS if os.name == 'nt' else core.vmp.TARGET]
-            for version, message in [(None, name), (2, 'ABI 2'), (1, '接口不完整')]:
+            for version, message in [(None, name), (1, 'ABI 1'), (2, '接口不完整')]:
                 if version:
                     src = f'#[no_mangle] pub extern "C" fn gb_abi_version() -> u32 {{ {version} }}'
+                    if version == 2:
+                        for symbol in core.EXPORTS - {'gb_abi_version', 'gb_classify_clone'}:
+                            src += f'#[no_mangle] pub extern "C" fn {symbol}() {{}}'
                     subprocess.run(['rustc', '--crate-type=cdylib', '-', '-o', name],
                                    cwd=root, input=src.encode(), check=True)
                 result = subprocess.run([cli, 'clone', 'https://github.com/example/test.git'],

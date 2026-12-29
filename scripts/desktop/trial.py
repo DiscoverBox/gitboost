@@ -129,8 +129,8 @@ def launch(profile):
 
 def manage_button(screen, width):
     # The trial profile contains one custom node. Look for the blue Manage
-    # link next to Test below the settings switches, not the Save button.
-    inset = 22 if width <= 948 else 34 if width <= 1080 else 54
+    # link next to Test in the first row of the node list.
+    inset = 22 if width <= 908 else 34 if width <= 1040 else 54
     scale = screen.width / width
     x = width - inset - 28
 
@@ -139,7 +139,7 @@ def manage_button(screen, width):
         pixels = (screen.getpixel((column, y)) for column in span)
         return sum(r < 125 and b > 170 and b - g > 50 and g - r > 30 for r, g, b in pixels) >= 2
 
-    rows = [y for y in range(screen.height // 3, screen.height - round(290 * scale))
+    rows = [y for y in range(round((135 if WIN else 164) * scale), round((190 if WIN else 219) * scale))
             if link_at(x, y) and link_at(x - 44, y)]
     if len(rows) >= 5:
         return x, round((rows[0] + rows[-1]) / (2 * scale)) + (29 if WIN else 0)
@@ -148,8 +148,8 @@ def manage_button(screen, width):
 
 def open_node_editor(ui, pid):
     from PIL import Image
-    ui.focus(pid)
-    ui.click(pid, 60, 329)
+    compare.open_settings(ui, pid)
+    ui.click(pid, 60, 173)
     time.sleep(1)
     tag = 'GitBoost-settings' if os.getenv('PROTECTED_CORE') else 'Input-settings'
 
@@ -158,16 +158,10 @@ def open_node_editor(ui, pid):
         with Image.open(ROOT / (name + '.png')) as image:
             return manage_button(image.convert('RGB'), ui.logical_width(pid))
 
-    if not WIN:
-        assert locate(tag + '-top') is None, 'expected node links below the viewport'
-    for _ in range(3):
-        ui.scroll_settings(pid)
-        time.sleep(1)
-        button = locate(tag)
-        if button:
-            ui.click(pid, *button)
-            return
-    raise TimeoutError('Manage link not visible after scrolling settings')
+    button = locate(tag)
+    if not button:
+        raise TimeoutError('Manage link not visible on the nodes page')
+    ui.click(pid, *button)
 
 
 def pinyin(pid, nodes):

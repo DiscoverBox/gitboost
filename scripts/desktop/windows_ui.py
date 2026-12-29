@@ -38,8 +38,9 @@ def windows(pid):
 
 
 def visible(pid):
-    return [h for h, _, shown, width, height in windows(pid)
-            if shown and width >= 800 and height >= 500]
+    return [h for h, cls, shown, width, height in windows(pid)
+            if shown and cls not in ('#32770', '#32768') and height >= 500
+            and (width >= 800 or 378 <= width * 96 / ui.GetDpiForWindow(h) <= 382)]
 
 
 def tray(pid):

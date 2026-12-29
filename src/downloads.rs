@@ -3,7 +3,6 @@ use crate::{
     models::{DownloadAttempt, DownloadFailure, DownloadTarget, NodeDefinition},
 };
 use std::{process::Command, sync::mpsc, thread, time::Duration};
-use url::Url;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -20,19 +19,51 @@ fn hide_console(command: &mut Command) {
 #[cfg(not(target_os = "windows"))]
 fn hide_console(_command: &mut Command) {}
 
-pub fn prepare_target(original_url: &str, node: &NodeDefinition) -> Result<DownloadTarget, String> {
-    let (original_url, file_name) = normalize_github_url(original_url)?;
-    let accelerated_url = if let Some(suffix) = original_url.strip_prefix("https://github.com/") {
-        format!("{}{suffix}", node.rewrite_base)
-    } else if original_url.starts_with("https://raw.githubusercontent.com/") {
-        let proxy_base = node
-            .rewrite_base
-            .strip_suffix("https://github.com/")
-            .ok_or_else(|| "下载线路格式无效".to_string())?;
-        format!("{proxy_base}{original_url}")
-    } else {
-        return Err("下载地址不是受支持的 GitHub HTTPS 地址".into());
+// Only for clipboard suggestions. Manual input always goes through download_target.
+pub fn is_quick_download_url(input: &str) -> bool {
+    let value = input.trim();
+    if value.len() > 4096 || value.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(value) else {
+        return false;
     };
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    let Some(mut parts) = url.path_segments() else {
+        return false;
+    };
+    if !parts.next().is_some_and(|s| !s.is_empty()) || !parts.next().is_some_and(|s| !s.is_empty())
+    {
+        return false;
+    }
+    let rest: Vec<_> = parts.collect();
+    if rest.iter().any(|part| part.is_empty()) {
+        return false;
+    }
+    match url.host_str() {
+        Some("raw.githubusercontent.com") => rest.len() >= 2,
+        Some("github.com") => matches!(
+            rest.as_slice(),
+            ["archive", _, ..]
+                | ["raw", _, _, ..]
+                | ["releases", "download", _, _, ..]
+                | ["releases", "latest", "download", _, ..]
+        ),
+        _ => false,
+    }
+}
+
+pub fn prepare_target(original_url: &str, node: &NodeDefinition) -> Result<DownloadTarget, String> {
+    let [original_url, accelerated_url, file_name] =
+        gitboost_core::download_target(original_url, &node.rewrite_base)?;
     Ok(DownloadTarget {
         accelerated_url,
         original_url,
@@ -177,40 +208,11 @@ fn browser_command(url: &str) -> Command {
     command
 }
 
+#[cfg(test)]
 fn normalize_github_url(input: &str) -> Result<(String, String), String> {
-    let trimmed = input.trim();
-    if trimmed.len() > 4_096 {
-        return Err("下载地址过长".into());
-    }
-    let mut url = Url::parse(trimmed).map_err(|_| "请输入完整的 GitHub 地址")?;
-    if url.scheme() != "https"
-        || !matches!(
-            url.host_str(),
-            Some("github.com" | "raw.githubusercontent.com")
-        )
-    {
-        return Err(
-            "仅支持 https://github.com/ 或 https://raw.githubusercontent.com/ 下的地址".into(),
-        );
-    }
-    if url.port().is_some_and(|port| port != 443) {
-        return Err("GitHub 下载地址不能指定自定义端口".into());
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err("下载地址不能包含用户名、密码或 Token".into());
-    }
-    if url.query().is_some() || url.fragment().is_some() {
-        return Err("下载地址不能包含查询参数或片段".into());
-    }
-    let file_name = url
-        .path_segments()
-        .and_then(|parts| parts.filter(|part| !part.is_empty()).next_back())
-        .unwrap_or("github.com")
-        .to_owned();
-    if url.port() == Some(443) {
-        url.set_port(None).map_err(|_| "无法规范化下载地址")?;
-    }
-    Ok((url.to_string(), file_name))
+    let [url, _, name] =
+        gitboost_core::download_target(input, "https://proxy.example/https://github.com/")?;
+    Ok((url, name))
 }
 
 fn probe(target: &DownloadTarget) -> Result<(), String> {
@@ -260,6 +262,54 @@ mod tests {
                 detail: "HTTP 500".into(),
             })
         }
+    }
+
+    #[test]
+    fn clipboard_only_suggests_file_urls() {
+        for path in [
+            "releases/download/v1/bin",
+            "releases/latest/download/file",
+            "archive/main.zip",
+            "raw/branch/file",
+        ] {
+            assert!(is_quick_download_url(&format!(
+                "https://github.com/u/r/{path}"
+            )));
+        }
+        assert!(is_quick_download_url(
+            " https://raw.githubusercontent.com/u/r/main/x "
+        ));
+        for url in [
+            "https://github.com/u/r",
+            "https://github.com/u/r/releases/tag/v1",
+            "https://github.com/u/r/archive/file?token=1",
+            "https://token@github.com/u/r/raw/a/b",
+            "https://github.com.example/u/r/archive/file",
+            "plain text",
+        ] {
+            assert!(!is_quick_download_url(url))
+        }
+    }
+
+    #[test]
+    fn download_byte_limit_and_raw_path() {
+        let url = "https://raw.githubusercontent.com/user/repo/main/";
+        let address = format!("{url}{}", "x".repeat(4096 - url.len()));
+        let node = NodeDefinition {
+            id: "a".into(),
+            name: "A".into(),
+            enabled: true,
+            built_in: false,
+            rewrite_base: "https://proxy.example/https://github.com/".into(),
+        };
+        assert_eq!(
+            prepare_target(&address, &node).unwrap().accelerated_url,
+            format!("https://proxy.example/{address}")
+        );
+        assert_eq!(
+            prepare_target(&(address + "a"), &node).unwrap_err(),
+            "下载地址过长"
+        );
     }
 
     #[test]

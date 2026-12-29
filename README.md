@@ -2,7 +2,7 @@
 
 GitBoost 为公开 GitHub 仓库选择可用的 HTTPS 加速线路。仓库里的 `origin` 仍然是 `https://github.com/...`，更换线路时不用修改 remote；GitBoost 写入的规则默认让 push 直连 GitHub。
 
-> “仅加速清单”默认开启“自动发现公开仓库”。开启加速后，第三方节点可能通过匿名检测获知清单外的仓库名称，包括私有仓库名称。若需保密，请先在“路由清单”中关闭自动发现，只添加公开仓库。第三方节点能看到经它加速的仓库路径和传输内容。
+> “仅加速清单”默认开启“自动发现公开仓库”。开启加速后，第三方节点可能通过匿名检测获知清单外的仓库名称，包括私有仓库名称。若需保密，请先在“设置 → 加速规则”中关闭自动发现，只添加公开仓库。第三方节点能看到经它加速的仓库路径和传输内容。
 
 ## 下载与开始使用
 
@@ -135,7 +135,8 @@ cargo build --locked --release
 ```
 
 - 默认沿用正式版的 `pro.gitboost.desktop` 目录、系统 Git 配置和 MCP 端口 `38476`。升级前先从托盘退出旧版。启动时会重新应用已启用的配置，无需重新导入仓库清单。全新安装默认关闭加速和 MCP。
-- 关闭窗口后托盘仍可用。左键唤起窗口，右键可测速、切换加速或退出。登录启动项使用 `--background` 参数。要取消系统 Git 接管，请在“设置”中选择“恢复 Git 配置”。
+- 主窗口使用一个开关控制加速。点击范围可打开“加速规则”，右上角齿轮打开独立设置窗。关闭两个窗口后托盘仍可用。左键唤起主窗，右键可测速、切换加速、下载、打开设置或退出。登录启动项使用 `--background` 参数。要取消系统 Git 接管，请在“设置 → 诊断与恢复”中选择“恢复 Git 配置”。
+- 主窗底部和托盘的“文件下载”使用同一个弹窗。主窗聚焦且无弹窗时，按 ⌘V 或 Ctrl+V 可预填 GitHub 文件链接，确认后才发起下载。
 - 使用 `cargo run --locked -- --isolated` 测试独立配置。该模式沿用此前试用版的 `pro.gitboost.iced` 目录，使用独立的 `global.gitconfig` 和 MCP 端口 `38477`。独立配置不会自动导入系统 Git。若装过试用版，请先关闭它的登录启动项。
 
 ### 测试命令
@@ -170,7 +171,7 @@ Native builds 的 `live` 选项会让 [trial.py](scripts/desktop/trial.py) 调�
 
 ### 默认使用 VMProtect 动态库
 
-Windows x64 和 Apple Silicon Mac 上，开发、构建、测试和打包默认启用 `protected-core`。仓库地址规范化、代理前缀规范化和健康评分通过 [gitboost-core](crates/gitboost-core/src/logic.rs) 对应的动态库调用，主程序不编入备用实现。VMProtect Ultimate 3.12 对三个业务入口及 ABI 版本入口使用 Ultra 模式（变异和虚拟化）。构建脚本检查四个入口的保护模式，任一不符即终止构建。界面、Git 调用、网络请求、第三方依赖和编译器生成的辅助代码不保证被虚拟化。源码仍公开。
+Windows x64 和 Apple Silicon Mac 上，开发、构建、测试和打包默认启用 `protected-core`。ABI 2 将仓库与代理地址规范化、健康更新、批量选线、克隆重试、复测、下载目标、路由与 Git 错误分类交给 [gitboost-core](crates/gitboost-core/src/logic.rs) 对应的动态库，主程序不编入备用实现。VMProtect Ultimate 3.12 对 13 个业务入口及 ABI 版本入口使用 Ultra 模式（变异和虚拟化）。构建脚本检查 14 个入口的保护模式，任一不符即终止构建。界面、Git 调用、网络请求、第三方依赖和编译器生成的辅助代码不保证被虚拟化。源码仍公开。
 
 **本地制作**　Apple Silicon Mac 需要 Xcode、Parallels 和已登录的 Windows 11 虚拟机，虚拟机中按默认路径安装 Ultimate。制作 Windows 库还需 Rust 的 `x86_64-pc-windows-msvc` 目标、cargo-xwin、LLVM 和 lld-link。首次使用 cargo-xwin 会下载 Windows SDK 和 MSVC 运行库。以下命令只生成本地文件。
 
@@ -200,7 +201,7 @@ macOS 把 `libgitboost_core.dylib` 放在应用的 `Contents/Frameworks/`，Wind
 
 ### Release 二进制检查
 
-普通版和保护版的 Release 构建都使用 `obfstr` 处理 3 个节点目录地址、默认代理地址、测速仓库地址、7 条目录提示和 16 条地址校验提示。保护版先编译核心库，再对四个入口应用 VMProtect Ultra。地址校验入口负责选择规则和返回错误，逐字符扫描由独立的原生函数执行。以源码方式开发时保留原文。程序运行时会还原字符串，源码和本地缓存仍可读取，不能用这种方式保管密钥。
+普通版和保护版的 Release 构建都使用 `obfstr` 处理 3 个节点目录地址、默认代理地址、测速仓库地址、7 条目录提示和 16 条地址校验提示。保护版先编译核心库，再对 14 个入口应用 VMProtect Ultra。地址校验入口负责选择规则和返回错误，逐字符扫描由独立的原生函数执行。以源码方式开发时保留原文。程序运行时会还原字符串，源码和本地缓存仍可读取，不能用这种方式保管密钥。
 
 打包脚本检查桌面端、CLI 和所用的核心库。制作核心库时还会在虚拟化前后分别检查。发现[检查清单](scripts/desktop/package.py)中的完整 UTF-8 或 UTF-16LE 明文会终止构建。调整受保护的地址或提示时，请同步更新 `RELEASE_STRINGS`，并运行 `python3 -m unittest discover -s scripts/desktop -p test_protected_core.py`。
 

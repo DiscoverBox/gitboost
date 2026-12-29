@@ -21,12 +21,18 @@ MANIFEST = ROOT / 'protected/manifest.json'
 STAGE = ROOT / 'target/protected-core'
 WINDOWS = 'x86_64-pc-windows-msvc'
 FILES = {vmp.TARGET: 'libgitboost_core.dylib', WINDOWS: 'gitboost_core.dll'}
-EXPORTS = {'gb_abi_version', 'gb_normalize_repository', 'gb_normalize_proxy', 'gb_health_score'}
+ABI = 2
+EXPORTS = {
+    'gb_abi_version', 'gb_normalize_repository', 'gb_normalize_proxy', 'gb_health_score',
+    'gb_update_health', 'gb_plan_probes', 'gb_rank_nodes', 'gb_next_attempt',
+    'gb_recheck_action', 'gb_download_target', 'gb_route_request', 'gb_match_rewrite',
+    'gb_classify_probe', 'gb_classify_clone',
+}
 
 
 def source_hash():
     digest = hashlib.sha256()
-    for name in ('Cargo.toml', 'src/lib.rs', 'src/logic.rs', 'src/ffi.rs'):
+    for name in ('Cargo.toml', 'src/lib.rs', 'src/logic.rs', 'src/ffi.rs', 'src/wire.rs'):
         data = (ROOT / 'crates/gitboost-core' / name).read_bytes().replace(b'\r\n', b'\n')
         digest.update(name.encode() + b'\0' + data + b'\0')
     return digest.hexdigest()
@@ -125,7 +131,7 @@ def produce(target):
 
 def prepare(target, download=None):
     manifest = json.loads(MANIFEST.read_bytes())
-    if manifest['abi'] != 1 or manifest['source_sha256'] != source_hash():
+    if manifest['abi'] != ABI or manifest['source_sha256'] != source_hash():
         raise ValueError('Core source or ABI changed. Rebuild and pin both libraries.')
     name = FILES[target]
     path = STAGE / name

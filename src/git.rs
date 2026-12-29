@@ -1,5 +1,5 @@
 use crate::models::{
-    HealthSummary, NodeDefinition, NodeStatus, RouteEntry, RouteScope, Settings, TEST_REPOSITORY,
+    HealthSummary, NodeDefinition, RouteEntry, RouteScope, Settings, TEST_REPOSITORY,
 };
 use chrono::Utc;
 use std::{
@@ -15,7 +15,7 @@ use wait_timeout::ChildExt;
 use std::os::windows::process::CommandExt;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(18);
-const SLOW_THRESHOLD_MS: u64 = 2_500;
+use gitboost_core::{Counts, Node, Purpose};
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -156,9 +156,24 @@ fn hide_console(command: &mut Command) {
 fn hide_console(_command: &mut Command) {}
 
 pub fn test_node(node: &NodeDefinition, previous: &HealthSummary) -> HealthSummary {
-    let mut next = previous.clone();
+    try_test_node(node, previous).expect("GitBoost 核心库检测失败")
+}
+
+fn counts(h: &HealthSummary) -> Counts {
+    Counts {
+        attempts: h.attempt_count,
+        successes: h.success_count,
+        failures: h.consecutive_failures,
+    }
+}
+
+pub(crate) fn try_test_node(
+    node: &NodeDefinition,
+    previous: &HealthSummary,
+) -> Result<HealthSummary, String> {
     let repository = release_string!(TEST_REPOSITORY);
-    for _ in 0..2 {
+    let mut samples: [Result<u64, String>; 2] = [Ok(0), Ok(0)];
+    for sample in &mut samples {
         let started = Instant::now();
         let config = format!("url.{}.insteadOf=https://github.com/", node.rewrite_base);
         let result = run_git_with_environment(
@@ -174,52 +189,35 @@ pub fn test_node(node: &NodeDefinition, previous: &HealthSummary) -> HealthSumma
             GitEnvironment::AnonymousProbe,
         );
         let elapsed = started.elapsed().as_millis() as u64;
-        next.attempt_count = next.attempt_count.saturating_add(1);
-        match result {
-            Ok(output) if output.status.success() && valid_ls_remote(&output.stdout) => {
-                next.success_count = next.success_count.saturating_add(1);
-                next.consecutive_failures = 0;
-                next.failure_reason = None;
-                next.recent_latencies_ms.push(elapsed);
-                if next.recent_latencies_ms.len() > 7 {
-                    next.recent_latencies_ms.remove(0);
-                }
-            }
+        *sample = match result {
+            Ok(output) if output.status.success() && valid_ls_remote(&output.stdout) => Ok(elapsed),
             Ok(output) => {
-                next.consecutive_failures = next.consecutive_failures.saturating_add(1);
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 let stdout = String::from_utf8_lossy(&output.stdout);
-                next.failure_reason = Some(classify_failure(&format!("{stderr}\n{stdout}")).into());
+                Err(classify_failure(&format!("{stderr}\n{stdout}"))?.into())
             }
-            Err(error) => {
-                next.consecutive_failures = next.consecutive_failures.saturating_add(1);
-                next.failure_reason = Some(error.into());
-            }
-        }
+            Err(error) => Err(error.into()),
+        };
     }
-    next.checked_at = Some(Utc::now());
-    next.median_latency_ms = median(&next.recent_latencies_ms);
-    next.status = if next.consecutive_failures >= 2 {
-        if next
-            .failure_reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("Smart HTTP") || reason.contains("网页内容"))
-        {
-            NodeStatus::Incompatible
-        } else {
-            NodeStatus::Unavailable
-        }
-    } else if next
-        .median_latency_ms
-        .is_some_and(|latency| latency > SLOW_THRESHOLD_MS)
-    {
-        NodeStatus::Slow
-    } else if next.recent_latencies_ms.is_empty() {
-        NodeStatus::Unavailable
-    } else {
-        NodeStatus::Available
-    };
-    next
+    let h = gitboost_core::update_health(
+        counts(previous),
+        &previous.recent_latencies_ms,
+        samples
+            .each_ref()
+            .map(|s| s.as_ref().copied().map_err(String::as_str)),
+    )?;
+    Ok(HealthSummary {
+        attempt_count: h.counts.attempts,
+        success_count: h.counts.successes,
+        consecutive_failures: h.counts.failures,
+        recent_latencies_ms: h.latencies,
+        median_latency_ms: h.median,
+        status: h.status,
+        failure_reason: h.failed.and_then(|i| samples[i].as_ref().err().cloned()),
+        checked_at: Some(Utc::now()),
+        in_auto_pool: previous.in_auto_pool,
+        slow_until: previous.slow_until,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,8 +229,8 @@ pub enum RepositoryProbeStatus {
 pub fn probe_repository(
     node: &NodeDefinition,
     repository_url: &str,
-) -> Result<RepositoryProbeStatus, String> {
-    probe_repository_with_timeout(node, repository_url, COMMAND_TIMEOUT).map_err(Into::into)
+) -> Result<RepositoryProbeStatus, GitFailure> {
+    probe_repository_with_timeout(node, repository_url, COMMAND_TIMEOUT)
 }
 
 pub fn probe_repository_with_timeout(
@@ -254,7 +252,7 @@ pub fn probe_repository_with_timeout(
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        Err(classify_failure(&format!("{stderr}\n{stdout}")))
+        Err(classify_failure(&format!("{stderr}\n{stdout}")).map_err(GitFailure::Core)?)
     }
 }
 
@@ -276,6 +274,7 @@ fn valid_ls_remote(bytes: &[u8]) -> bool {
 // (including anonymous authentication failures) stay local to this lookup.
 #[derive(Debug)]
 pub enum GitFailure {
+    Core(String),
     Transport(String),
     Other(String),
 }
@@ -289,14 +288,17 @@ impl From<String> for GitFailure {
 impl From<GitFailure> for String {
     fn from(failure: GitFailure) -> Self {
         match failure {
-            GitFailure::Transport(message) | GitFailure::Other(message) => message,
+            GitFailure::Core(message)
+            | GitFailure::Transport(message)
+            | GitFailure::Other(message) => message,
         }
     }
 }
 
-fn classify_failure(raw: &str) -> GitFailure {
+fn classify_failure(raw: &str) -> Result<GitFailure, String> {
     use GitFailure::{Other, Transport};
-    let lower = raw.to_ascii_lowercase();
+    use gitboost_core::ProbeReason;
+    let (reason, transport) = gitboost_core::classify_probe(raw)?;
     let detail = sanitize_line(
         raw.lines()
             .find(|line| !line.trim().is_empty())
@@ -309,64 +311,54 @@ fn classify_failure(raw: &str) -> GitFailure {
             format!("{summary}：{detail}")
         }
     };
-    // Do not classify a repository name such as "org/timeout" as an outage.
-    let reason = lower
-        .rsplit_once("': ")
-        .map_or(lower.as_str(), |(_, reason)| reason);
-    if reason.contains("authentication") || reason.contains("terminal prompts disabled") {
-        Other(message("节点要求认证，不符合公开 Smart HTTP"))
-    } else if reason.contains("returned error: 429") {
-        Transport(message("节点请求频率受限"))
-    } else if reason.contains("not found") || reason.contains("returned error: 4") {
-        Other(message("测试仓库无法访问，节点可能不兼容 Smart HTTP"))
-    } else if reason.contains("timed out") || reason.contains("timeout") {
-        Transport(message("连接超时"))
-    } else if reason.contains("could not resolve host")
-        || reason.contains("name or service not known")
-    {
-        Transport(message("DNS 解析失败"))
-    } else if reason.contains("ssl") || reason.contains("tls") || reason.contains("certificate") {
-        Transport(message("TLS 连接失败"))
-    } else if reason.contains("failed to connect")
-        || reason.contains("connection refused")
-        || reason.contains("connection reset")
-        || reason.contains("returned error: 5")
-    {
-        Transport(message("无法连接节点"))
-    } else if reason.contains("redirect") {
-        Other(message("重定向异常"))
-    } else if reason.contains("html") || reason.contains("content-type") {
-        Other(message("返回网页内容，不支持 Git Smart HTTP"))
+    let summary = match reason {
+        ProbeReason::Auth => "节点要求认证，不符合公开 Smart HTTP",
+        ProbeReason::Limited => "节点请求频率受限",
+        ProbeReason::NotFound => "测试仓库无法访问，节点可能不兼容 Smart HTTP",
+        ProbeReason::Timeout => "连接超时",
+        ProbeReason::Dns => "DNS 解析失败",
+        ProbeReason::Tls => "TLS 连接失败",
+        ProbeReason::Connect => "无法连接节点",
+        ProbeReason::Redirect => "重定向异常",
+        ProbeReason::Html => "返回网页内容，不支持 Git Smart HTTP",
+        ProbeReason::Unknown => "Git Smart HTTP 检测失败",
+    };
+    Ok(if transport {
+        Transport(message(summary))
     } else {
-        Other(message("Git Smart HTTP 检测失败"))
-    }
-}
-
-fn median(values: &[u64]) -> Option<u64> {
-    if values.is_empty() {
-        return None;
-    }
-    let mut sorted = values.to_vec();
-    sorted.sort_unstable();
-    let middle = sorted.len() / 2;
-    Some(if sorted.len() % 2 == 0 {
-        (sorted[middle - 1] + sorted[middle]) / 2
-    } else {
-        sorted[middle]
+        Other(message(summary))
     })
 }
 
-pub fn choose_node<'a>(nodes: &'a [(NodeDefinition, HealthSummary)]) -> Option<&'a NodeDefinition> {
-    let mut candidates: Vec<_> = nodes
-        .iter()
-        .filter(|(node, health)| {
-            node.enabled
-                && health.in_auto_pool
-                && matches!(health.status, NodeStatus::Available | NodeStatus::Slow)
-        })
-        .collect();
-    candidates.sort_by_key(|(_, health)| health_score(health));
-    candidates.first().map(|(node, _)| node)
+pub(crate) fn snapshot_node<'a>(node: &'a NodeDefinition, h: &HealthSummary) -> Node<'a> {
+    Node {
+        id: &node.id,
+        base: "",
+        counts: counts(h),
+        median: h.median_latency_ms,
+        status: h.status,
+        enabled: node.enabled,
+        pooled: h.in_auto_pool,
+        candidate: false,
+        required: false,
+        current: false,
+        cooling: false,
+        excluded: false,
+    }
+}
+pub(crate) fn default_order(
+    nodes: &[(NodeDefinition, HealthSummary)],
+) -> Result<Vec<usize>, String> {
+    let rows: Vec<_> = nodes.iter().map(|(n, h)| snapshot_node(n, h)).collect();
+    Ok(gitboost_core::rank_nodes(Purpose::Default, &rows)?.indices)
+}
+pub(crate) fn try_choose_node(
+    nodes: &[(NodeDefinition, HealthSummary)],
+) -> Result<Option<&NodeDefinition>, String> {
+    Ok(default_order(nodes)?.first().map(|&i| &nodes[i].0))
+}
+pub fn choose_node(nodes: &[(NodeDefinition, HealthSummary)]) -> Option<&NodeDefinition> {
+    try_choose_node(nodes).expect("GitBoost 核心库选线失败")
 }
 
 pub fn health_score(health: &HealthSummary) -> u64 {
@@ -1162,10 +1154,10 @@ mod tests {
 
     #[test]
     fn distinguishes_transport_failures_from_anonymous_repository_denials() {
-        for status in [401, 403, 404, 429, 502, 503] {
+        for status in [401, 403, 404, 429, 500, 502, 503, 504] {
             let error = classify_failure(&format!(
                 "fatal: unable to access 'https://github.com/ssl/timeout.git/': The requested URL returned error: {status}"
-            ));
+            )).unwrap();
             assert_eq!(
                 matches!(error, GitFailure::Transport(_)),
                 status == 429 || status >= 500
@@ -1614,7 +1606,17 @@ mod tests {
 
     #[test]
     fn median_is_stable() {
-        assert_eq!(median(&[30, 10, 20]), Some(20));
-        assert_eq!(median(&[10, 20]), Some(15));
+        assert_eq!(
+            gitboost_core::update_health(Counts::default(), &[30], [Ok(10), Ok(20)])
+                .unwrap()
+                .median,
+            Some(20)
+        );
+        assert_eq!(
+            gitboost_core::update_health(Counts::default(), &[], [Ok(10), Ok(20)])
+                .unwrap()
+                .median,
+            Some(15)
+        );
     }
 }

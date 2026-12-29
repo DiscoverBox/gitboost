@@ -80,14 +80,43 @@ pub(super) static CHINESE: LazyLock<(Font, Font)> = LazyLock::new(|| {
     (FONT, BOLD)
 });
 
-const NAV: [(Page, &str); 6] = [
-    (Page::Overview, "总览"),
-    (Page::Routes, "路由清单"),
-    (Page::Download, "文件下载"),
+const NAV: [(Page, &str); 5] = [
+    (Page::Routes, "加速规则"),
+    (Page::Nodes, "节点管理"),
     (Page::Usage, "使用日志"),
-    (Page::Diagnostics, "环境诊断"),
-    (Page::Settings, "设置"),
+    (Page::Diagnostics, "诊断与恢复"),
+    (Page::Settings, "常规"),
 ];
+
+pub(super) fn node_summary(s: &AppSnapshot) -> Option<String> {
+    let id = s.settings.current_node_id.as_ref()?;
+    let n = s.nodes.iter().find(|n| &n.node.id == id)?;
+    Some(match n.health.median_latency_ms {
+        Some(ms) => format!("{} · {ms} ms", n.node.name),
+        None => n.node.name.clone(),
+    })
+}
+fn has_pool(s: &AppSnapshot) -> bool {
+    s.nodes.iter().any(|n| {
+        n.node.enabled
+            && n.health.in_auto_pool
+            && matches!(n.health.status, NodeStatus::Available | NodeStatus::Slow)
+    })
+}
+pub(super) fn fatal(error: &String) -> Element<'_, ()> {
+    container(
+        column![
+            bold("核心库故障", 22).color(RED),
+            label("请重新安装 GitBoost。", 14),
+            scrollable(hint(error).wrapping(text::Wrapping::WordOrGlyph)).height(180)
+        ]
+        .spacing(16),
+    )
+    .padding(28)
+    .center(Fill)
+    .style(|_| container::background(WHITE))
+    .into()
+}
 
 fn ui_text<'a>(value: impl Into<String>, size: u32, font: Font) -> Text<'a> {
     let value = value.into();
@@ -215,7 +244,7 @@ fn input<'a>(
             text_input::Style {
                 background: color!(0xfbfdff).into(),
                 border: border::rounded(8).width(1).color(edge),
-                placeholder: color!(0x7891a4),
+                placeholder: MUTED,
                 value: INK,
                 ..text_input::default(theme, status)
             }
@@ -328,47 +357,76 @@ fn checked(health: &HealthSummary) -> String {
 }
 
 impl App {
-    pub(super) fn content(&self) -> View<'_> {
+    pub(super) fn content(&self, settings: bool) -> View<'_> {
         let mut layers = stack![];
         if let Some(s) = &self.snapshot {
-            let scroll = responsive(move |size| {
-                let body = match self.page {
-                    Page::Overview => self.overview(s),
-                    Page::Routes => self.routes(s),
-                    Page::Download => self.downloads(),
-                    Page::Diagnostics => self.diagnostics(s),
-                    Page::Usage => self.logs(s),
-                    Page::Settings => self.settings(s),
-                };
-                let inset = if size.width <= 720. {
-                    22
-                } else if size.width <= 852. {
-                    34
-                } else {
-                    54
-                };
-                let page = container(body)
-                    .width(Fill)
-                    .max_width(1020)
-                    .padding([39, inset]);
-                scrollable(page)
-                    .id("content")
-                    .height(Fill)
-                    .width(Fill)
-                    .direction(scrollable::Direction::Vertical(
-                        scrollable::Scrollbar::new().width(5).scroller_width(5),
-                    ))
-                    .into()
-            });
-            let top = if cfg!(windows) { 0 } else { 29 };
-            let main = container(scroll).width(Fill).padding(padding::top(top));
-            layers = layers.push(row![self.sidebar(s.environment.routing_active), main]);
-            if let Some(dialog) = &self.dialog {
-                layers = layers.push(opaque(
-                    container(self.modal(dialog, s))
-                        .center(Fill)
-                        .style(|_| container::background(Color { a: 0.32, ..INK })),
-                ));
+            if settings {
+                let scroll = responsive(move |size| {
+                    let body = match self.page {
+                        Page::Nodes => self.nodes(s),
+                        Page::Routes => self.routes(s),
+
+                        Page::Diagnostics => self.diagnostics(s),
+                        Page::Usage => self.logs(s),
+                        Page::Settings => self.settings(s),
+                    };
+                    let inset = if size.width <= 720. {
+                        22
+                    } else if size.width <= 852. {
+                        34
+                    } else {
+                        54
+                    };
+                    let page = container(body)
+                        .width(Fill)
+                        .max_width(1020)
+                        .padding([39, inset]);
+                    scrollable(page)
+                        .id("content")
+                        .height(Fill)
+                        .width(Fill)
+                        .direction(scrollable::Direction::Vertical(
+                            scrollable::Scrollbar::new().width(5).scroller_width(5),
+                        ))
+                        .into()
+                });
+                let top = if cfg!(windows) { 0 } else { 29 };
+                let main = container(scroll).width(Fill).padding(padding::top(top));
+                layers = layers.push(row![self.sidebar(), main]);
+                if let Some(dialog) = &self.dialog {
+                    layers = layers.push(opaque(
+                        container(self.modal(dialog, s))
+                            .center(Fill)
+                            .style(|_| container::background(Color { a: 0.32, ..INK })),
+                    ));
+                }
+            } else {
+                layers = layers.push(responsive(move |size| {
+                    let compact = size.height < 450.;
+                    let view = self.overview(s, compact);
+                    if compact {
+                        scrollable(view)
+                            .height(Fill)
+                            .width(Fill)
+                            .direction(scrollable::Direction::Vertical(
+                                scrollable::Scrollbar::new().width(5).scroller_width(5),
+                            ))
+                            .into()
+                    } else {
+                        view
+                    }
+                }));
+                if let Some(dialog) = &self.main_dialog {
+                    layers = layers.push(opaque(responsive(move |size| {
+                        let top = if size.height < 450. { 8 } else { 24 };
+                        let max_height = (size.height - 165.).clamp(110., 300.);
+                        container(self.main_modal(dialog, s, max_height))
+                            .padding(padding::top(top))
+                            .center(Fill)
+                            .style(|_| container::background(Color { a: 0.32, ..INK }))
+                            .into()
+                    })));
+                }
             }
         } else {
             let body: View = if self.busy.is_some() {
@@ -378,7 +436,15 @@ impl App {
             };
             layers = layers.push(container(body).center(Fill));
         }
-        if let Some((note, error)) = &self.notice {
+        let current_window = if settings {
+            self.settings_window
+        } else {
+            self.window
+        };
+        if let Some((note, error)) = &self.notice
+            && self.notice_window.is_some()
+            && self.notice_window == current_window
+        {
             let banner = container(
                 row![
                     label(note, 12)
@@ -389,12 +455,12 @@ impl App {
                 .spacing(10)
                 .align_y(Center),
             )
-            .width(430)
+            .width(if settings { 430 } else { 344 })
             .padding([11, 16])
             .style(|theme| card(theme).border(border::rounded(10).width(1).color(LINE)));
             layers = layers.push(
                 container(opaque(banner))
-                    .padding(22)
+                    .padding(16)
                     .align_right(Fill)
                     .align_bottom(Fill),
             );
@@ -405,11 +471,8 @@ impl App {
             .into()
     }
 
-    fn sidebar(&self, on: bool) -> View<'_> {
+    fn sidebar(&self) -> View<'_> {
         static LOGO: LazyLock<image::Handle> = LazyLock::new(|| image::Handle::from_bytes(ICON));
-        static AUTHOR: LazyLock<image::Handle> = LazyLock::new(|| {
-            image::Handle::from_bytes(include_bytes!("../icons/discoverbox.webp").as_slice())
-        });
         let logo = button(
             row![
                 image(LOGO.clone()).width(34).height(34),
@@ -445,77 +508,13 @@ impl App {
                 .into()
         }))
         .spacing(4);
-        let author = button(
-            row![
-                image(AUTHOR.clone()).width(28).height(28),
-                column![
-                    bold("DiscoverBox", 11),
-                    label("github.com/DiscoverBox", 10).color(MUTED)
-                ]
-                .spacing(2)
-                .width(Fill),
-                label("↗", 14).color(MUTED)
-            ]
-            .spacing(8)
-            .align_y(Center),
-        )
-        .padding([13, 1])
-        .style(button::text)
-        .on_press(Message::Run(Job::Link("https://github.com/DiscoverBox")));
-        let signal = if on { BLUE } else { color!(0x7398b2) };
-        let dot = || {
-            container(space()).width(7).height(7).style(move |_| {
-                container::background(if on { BLUE } else { SOFT })
-                    .border(border::rounded(5).width(1).color(signal))
-            })
-        };
-        let wire = || {
-            container(space())
-                .width(7)
-                .height(1)
-                .style(move |_| container::background(signal))
-        };
-        let glyph = row![dot(), wire(), dot(), wire(), dot()].align_y(Center);
-        let state = row![
-            glyph,
-            column![
-                bold(
-                    if on {
-                        "加速已开启"
-                    } else {
-                        "当前为直连"
-                    },
-                    11
-                ),
-                label(
-                    if self.services.system_git {
-                        "系统 Git 配置"
-                    } else {
-                        "独立 Git 配置"
-                    },
-                    10
-                )
-                .color(MUTED)
-            ]
-            .spacing(2)
-        ]
-        .spacing(12)
-        .align_y(Center);
-        let info =
-            column![line(), author, line(), container(state).padding([13, 8])].padding([0, 7]);
         let top = if cfg!(windows) { 25 } else { 54 };
-        container(column![
-            logo,
-            space().height(29),
-            nav,
-            space().height(Fill),
-            info
-        ])
-        .width(228)
-        .height(Fill)
-        .padding(padding::top(top).left(14).right(14).bottom(18))
-        .style(|_| container::background(color!(0xe4f4ff)))
-        .into()
+        container(column![logo, space().height(29), nav])
+            .width(188)
+            .height(Fill)
+            .padding(padding::top(top).left(14).right(14))
+            .style(|_| container::background(color!(0xe4f4ff)))
+            .into()
     }
 
     fn test_button(&self, name: &str) -> View<'static> {
@@ -533,210 +532,207 @@ impl App {
         self.busy.is_none().then_some(Message::Run(job))
     }
 
-    fn board(&self, s: &AppSnapshot) -> View<'static> {
-        let on = s.environment.routing_active;
-        let node = s
-            .nodes
-            .iter()
-            .find(|n| Some(&n.node.id) == s.settings.current_node_id.as_ref());
-        let ring_color = if on { SOFT } else { color!(0x3087d2) };
-        let dot = container(space()).width(13).height(13).style(move |_| {
-            container::background(if on { BLUE } else { color!(0xa9e5ff) })
-                .border(border::rounded(10).width(1).color(WHITE))
-        });
-        let wire = || {
-            container(space())
-                .height(1)
-                .width(16)
-                .style(move |_| container::background(if on { BLUE } else { SOFT }))
-        };
-        let ring = container(row![wire(), dot, wire()].spacing(4).align_y(Center))
-            .center(54)
-            .style(move |_| {
-                container::background(ring_color).border(border::rounded(27).width(1).color(WHITE))
-            });
-        let config = if self.services.system_git {
-            "系统 Git 配置"
-        } else {
-            "独立 Git 配置"
-        };
-        let detail = if s.environment.include_registered {
-            "配置已注册"
-        } else {
-            "首次开启时自动注册"
-        };
-        let left = container(
-            row![
-                ring,
-                column![
-                    bold(config, 11).color(SOFT),
-                    bold(if on { "已生效" } else { "未接入" }, 21).color(WHITE),
-                    label(detail, 11).color(SOFT)
-                ]
-                .spacing(5)
-            ]
-            .spacing(16)
-            .align_y(Center),
-        )
-        .width(FillPortion(82))
-        .center_y(Fill)
-        .padding([18, 21])
-        .style(|_| container::background(BLUE).border(border::rounded(border::left(14))));
-        let fact = |name: &str, value: String| {
-            container(column![label(name, 11).color(MUTED), bold(value, 13)].spacing(5))
-                .width(Fill)
-                .center_y(Fill)
-                .padding([0, 23])
-        };
-        let scope = if s.settings.discovery_requested() {
-            "仅加速清单 · 自动发现"
-        } else if s.settings.route_scope == RouteScope::Allowlist {
-            "仅加速清单"
-        } else {
-            "全局加速"
-        };
-        let facts = column![
-            row![
-                fact("路由范围", scope.into()),
-                divider(),
-                fact(
-                    "线路模式",
-                    if on { "自动选择" } else { "GitHub 直连" }.into()
-                )
-            ]
-            .height(Fill),
-            line(),
-            row![
-                fact(
-                    "连接质量",
-                    node.map(|n| status(&n.health)).unwrap_or("尚未选路".into())
-                ),
-                divider(),
-                fact(
-                    "最近检测",
-                    node.map(|n| checked(&n.health))
-                        .unwrap_or("尚未检测".into())
-                )
-            ]
-            .height(Fill)
+    fn overview(&self, s: &AppSnapshot, compact: bool) -> View<'_> {
+        static LOGO: LazyLock<image::Handle> = LazyLock::new(|| image::Handle::from_bytes(ICON));
+        let mut top = row![
+            image(LOGO.clone()).width(28).height(28),
+            bold("GitBoost", 19)
         ]
-        .width(FillPortion(150))
-        .height(Fill);
-        container(row![left, facts].height(175)).style(card).into()
-    }
-
-    fn overview(&self, s: &AppSnapshot) -> View<'_> {
-        let on = s.settings.acceleration_enabled;
-        let title = if s.environment.routing_active {
-            "读取线路已接入"
-        } else if on {
-            "路由未完全生效"
-        } else {
-            "使用 GitHub 原地址，按需加速"
-        };
-        let mut page = column![
-            header(
-                title,
-                if on && !s.environment.routing_active {
-                    "请检查 Git 配置，修复后关闭并重新开启加速。"
-                } else {
-                    "GitBoost 只改写读取地址，仓库中保存的 origin 保持不变。"
-                },
-                btn(
-                    if on { "关闭加速" } else { "开启加速" },
-                    self.idle(Job::Acceleration(!on)),
-                    !on
-                )
-            ),
-            self.board(s)
-        ];
-        let environment = &s.environment;
-        if s.settings.discovery_requested() {
-            if s.settings.consent_acknowledged_at.is_some() && !s.settings.discovery_consent {
-                page = page.push(hint("自动发现需要单独确认。请重新开启加速并确认隐私提示，或先在路由清单中关闭自动发现。").color(RED));
-            }
-            if let Some(warning) = &environment.discovery_warning {
-                page = page.push(hint(warning).color(RED));
-            }
-        }
-        if !environment.git_available
-            || environment.conflicts > 0
-            || environment.conflict_scan_error.is_some()
-            || environment.trace2_target_overridden
-        {
-            let warning = if !environment.git_available {
-                "未检测到系统 Git"
-            } else if environment.trace2_target_overridden {
-                "Git Trace2 接入已失效"
-            } else {
-                "URL 重写规则冲突或检查失败"
-            };
-            page = page.push(space().height(16)).push(
-                row![
-                    bold(warning, 12).color(RED),
-                    link("查看诊断", Message::Go(Page::Diagnostics))
-                ]
-                .align_y(Center),
+        .spacing(8)
+        .align_y(Center);
+        if !self.services.system_git {
+            top = top.push(
+                container(hint("独立配置").color(DARK))
+                    .padding([3, 7])
+                    .style(|_| container::background(SOFT).border(border::rounded(6))),
             );
         }
-        if !s.nodes.iter().any(|n| {
-            n.node.enabled
-                && n.health.in_auto_pool
-                && matches!(n.health.status, NodeStatus::Available | NodeStatus::Slow)
-        }) {
-            page = page.push(space().height(18)).push(
+        let gear = button(text("⚙").size(24).center())
+            .width(36)
+            .padding(2)
+            .on_press(Message::Go(Page::Settings))
+            .style(button::text);
+        let top = top.push(space().width(Fill)).push(gear);
+        let on = s.settings.acceleration_enabled;
+        let env = &s.environment;
+        let broken = on && !env.routing_active;
+        let fatal = self.core_error.is_some();
+        let title = if fatal {
+            "核心库故障"
+        } else if broken {
+            "路由未完全生效"
+        } else if on {
+            "加速已开启"
+        } else {
+            "当前为直连"
+        };
+        let active = on && !broken && !fatal;
+        let fg = if active { WHITE } else { DARK };
+        let bg = if active { BLUE } else { SOFT };
+        let icon = stack![
+            container(space())
+                .width(46)
+                .height(46)
+                .style(move |_| container::Style::default()
+                    .border(border::rounded(23).color(fg).width(4))),
+            container(
                 container(
+                    container(space())
+                        .width(4)
+                        .height(23)
+                        .style(move |_| container::background(fg).border(border::rounded(2)))
+                )
+                .center_x(16)
+                .height(24)
+                .style(move |_| container::background(bg))
+            )
+            .center_x(46)
+        ];
+        let action = button(container(icon).center(116))
+            .padding(0)
+            .on_press_maybe(self.idle(Job::Acceleration(!on)).filter(|_| !fatal))
+            .style(move |_, state| button::Style {
+                background: Some(bg.into()),
+                border: border::rounded(58)
+                    .width(2)
+                    .color(if state == button::Status::Hovered {
+                        DARK
+                    } else {
+                        bg
+                    }),
+                ..Default::default()
+            });
+        let power = container(action).center(130).style(|_| {
+            container::Style::default().border(border::rounded(65).color(LINE).width(1))
+        });
+        let scope = if s.settings.discovery_requested() {
+            "仅加速清单 · 自动发现  ›"
+        } else if s.settings.route_scope == RouteScope::Allowlist {
+            "仅加速清单  ›"
+        } else {
+            "全局加速  ›"
+        };
+        let scope = button(ui_text(scope, 13, FONT))
+            .padding([7, 14])
+            .on_press(Message::Go(Page::Routes))
+            .style(|_, status| button::Style {
+                background: Some(
+                    if status == button::Status::Hovered {
+                        SOFT
+                    } else {
+                        color!(0xf3f7fb)
+                    }
+                    .into(),
+                ),
+                text_color: INK,
+                border: border::rounded(18),
+                ..Default::default()
+            });
+        let alert = if fatal {
+            Some(("请重新安装 GitBoost。", None))
+        } else if !env.git_available {
+            Some(("未检测到 Git", Some(Page::Diagnostics)))
+        } else if env.trace2_target_overridden {
+            Some(("Git Trace2 接入已失效", Some(Page::Diagnostics)))
+        } else if env.conflicts > 0 || env.conflict_scan_error.is_some() {
+            Some(("URL 重写冲突或检查失败", Some(Page::Diagnostics)))
+        } else if broken {
+            Some(("请检查 Git 配置", Some(Page::Diagnostics)))
+        } else if s.settings.discovery_requested()
+            && s.settings.consent_acknowledged_at.is_some()
+            && !s.settings.discovery_consent
+        {
+            Some(("请重新开启加速并确认自动发现", Some(Page::Routes)))
+        } else if s.settings.discovery_requested() && env.discovery_warning.is_some() {
+            Some(("自动发现异常", Some(Page::Routes)))
+        } else {
+            None
+        };
+        let testing =
+            self.progress.is_some() || matches!(self.busy, Some(Job::TestAll | Job::CheckPool));
+        let flex = if compact {
+            iced::Length::Fixed(16.)
+        } else {
+            Fill
+        };
+        let mut body = column![
+            top,
+            space().height(flex),
+            power,
+            space().height(16),
+            bold(title, 22).color(if broken || fatal { RED } else { INK }),
+            space().height(9)
+        ]
+        .align_x(Center);
+        if !fatal && (has_pool(s) || testing) {
+            let summary = node_summary(s).unwrap_or_else(|| "自动选路".into());
+            let name = if summary.chars().count() > 19 {
+                let tail = summary.rsplit_once(" · ").map_or("", |(_, ms)| ms);
+                format!("{}… {}", summary.chars().take(10).collect::<String>(), tail)
+            } else {
+                summary
+            };
+            body = body.push(
+                row![hint(name), self.test_button("重新测速")]
+                    .align_y(Center)
+                    .spacing(10),
+            );
+            if let Some((n, total)) = self.progress {
+                body = body.push(
+                    iced::widget::progress_bar(0.0..=total.max(1) as f32, n as f32)
+                        .length(180)
+                        .girth(3),
+                );
+            }
+        }
+        body = body
+            .push(space().height(16))
+            .push(scope)
+            .push(space().height(flex));
+        if let Some((warning, dest)) = alert {
+            let mut bar = row![hint(warning).color(RED)].align_y(Center).spacing(6);
+            if let Some(page) = dest {
+                bar = bar.push(link(
+                    if page == Page::Diagnostics {
+                        "查看诊断 ›"
+                    } else {
+                        "加速规则 ›"
+                    },
+                    Message::Go(page),
+                ));
+            }
+            body = body.push(bar).push(space().height(14));
+        } else if !has_pool(s) && !testing {
+            body = body
+                .push(
                     row![
-                        column![
-                            bold("自动线路池中还没有可用线路", 12),
-                            hint("系统线路和自定义节点都必须先通过真实 Git 检测。")
-                        ]
-                        .spacing(4)
-                        .width(Fill),
+                        hint("自动线路池中还没有可用线路"),
                         link("立即检测", Message::Run(Job::TestAll))
                     ]
+                    .spacing(6)
                     .align_y(Center),
                 )
-                .style(panel)
-                .padding([18, 16]),
-            );
+                .push(space().height(14));
         }
-        page = page.push(section(
-            "线路控制",
-            if s.settings.smart_retry && s.settings.acceleration_enabled {
-                "已接入终端的普通 GitHub HTTPS 克隆可自动换线。其他命令仍需手动重试。"
-            } else {
-                "换线后需手动重试。可在设置中为普通克隆开启智能重试。"
-            },
-            self.test_button("重新测速"),
-        ));
-        if let Some((n, total)) = self.progress {
-            page = page.push(
-                iced::widget::progress_bar(0.0..=total.max(1) as f32, n as f32)
-                    .length(Fill)
-                    .girth(3),
-            );
-        }
-        page.push(
-            container(
-                row![
-                    bold("线路模式", 12).width(Fill),
-                    switch(
-                        on,
-                        ("自动选择", Job::Acceleration(true)),
-                        ("直连", Job::Acceleration(false))
-                    )
-                ]
-                .align_y(Center),
+        body.push(line())
+            .push(
+                container(link("↓  文件下载", Message::Download))
+                    .center_x(Fill)
+                    .padding([12, 0]),
             )
-            .padding([12, 0]),
-        )
-        .push(foot(if self.services.system_git {
-            "退出后自动发现暂停，手动清单或全局加速规则仍生效。可在设置中恢复 Git 配置。"
-        } else {
-            "独立配置模式不改变系统 Git 的路由。第三方节点可看到公开仓库路径和传输内容。"
-        }))
-        .into()
+            .padding(
+                padding::top(if cfg!(windows) { 16 } else { 38 })
+                    .left(22)
+                    .right(22)
+                    .bottom(5),
+            )
+            .height(if compact {
+                iced::Length::Shrink
+            } else {
+                Fill
+            })
+            .width(Fill)
+            .into()
     }
 
     fn routes(&self, s: &AppSnapshot) -> View<'_> {
@@ -744,7 +740,7 @@ impl App {
         let discovery = s.settings.discovery_requested();
         let mut page = column![
             header(
-                "路由清单",
+                "加速规则",
                 if global {
                     "所有 GitHub HTTPS 仓库读取都会经过当前加速节点。"
                 } else if discovery {
@@ -866,71 +862,63 @@ impl App {
         page.into()
     }
 
-    fn downloads(&self) -> View<'_> {
-        let run = self
-            .idle(Job::Download(self.url.clone(), Vec::new()))
-            .filter(|_| !self.url.trim().is_empty());
+    fn downloads(&self, s: &AppSnapshot) -> View<'_> {
         let waiting = matches!(self.busy, Some(Job::Download(..)));
-        let address = input(
-            "https://github.com/... 或 https://raw.githubusercontent.com/...",
-            &self.url,
-            Message::Url,
-        )
-        .on_input_maybe((!waiting).then_some(Message::Url))
-        .on_submit_maybe(run.clone());
-        let start = btn(
-            if waiting {
-                "检测线路…"
+        let ready = has_pool(s) && self.core_error.is_none();
+        let start = self
+            .idle(Job::Download(self.url.clone(), self.attempted.clone()))
+            .filter(|_| {
+                ready
+                    && !self.url.trim().is_empty()
+                    && self.download.as_ref().is_none_or(|d| d.has_remaining)
+            });
+        let mut body = column![
+            hint("粘贴公开的 GitHub 或 Raw 文件地址。"),
+            input("https://github.com/…", &self.url, Message::Url)
+                .id("download-url")
+                .on_input_maybe((!waiting).then_some(Message::Url))
+                .on_submit_maybe(start.clone()),
+        ]
+        .spacing(12);
+        if self.core_error.is_some() {
+            body = body.push(bold("核心库故障，请重新安装 GitBoost。", 13).color(RED));
+        } else if waiting {
+            body = body.push(hint("检测线路…"));
+        } else if let Some(d) = &self.download {
+            if let Some(f) = &d.failure {
+                body = body
+                    .push(bold(&f.message, 13).color(RED))
+                    .push(hint(&f.detail).wrapping(text::Wrapping::WordOrGlyph));
             } else {
-                "开始下载"
-            },
-            run,
-            true,
-        );
-        let mut page = column![
-            header(
-                "文件下载",
-                "粘贴公开 GitHub 或 Raw 地址，当前线路不可用时会自动检测其他线路，再交给默认浏览器打开。",
-                space()
-            ),
-            container(
-                column![
-                    bold("GitHub 地址", 11),
-                    row![address, start].spacing(8).align_y(Center),
-                    hint("只检查地址格式，不会直连 GitHub 验证文件，实际可用性由当前线路探测。")
-                ].spacing(9)
-            ).padding(20).style(card),
-            section(
-                "下载线路",
-                "下载操作独立于 Git 路由清单。节点失败时不会静默改为 GitHub 直连。",
-                space()
-            )
-        ];
-        if let Some(d) = &self.download {
-            page = page
-                .push(row![hint("目标").width(100), bold(&d.target.file_name, 12)])
-                .push(space().height(14))
-                .push(row![
-                    hint("线路").width(100),
-                    label(&d.target.node_name, 12)
-                ])
-                .push(space().height(16));
-            if d.has_remaining {
-                page = page.push(btn(
-                    "换线路重试",
-                    self.idle(Job::Download(self.url.clone(), self.attempted.clone())),
-                    false,
-                ))
-            } else if d.failure.is_some() {
-                page = page.push(hint("自动线路池中的线路均无法获取此文件。"))
+                body = body.push(
+                    bold(
+                        format!("已通过 {} 打开 {}", d.target.node_name, d.target.file_name),
+                        13,
+                    )
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                );
             }
-        } else {
-            page = page.push(empty(
-                "等待 GitHub 地址",
-                "支持 github.com 和 raw.githubusercontent.com 下的公开地址。",
-            ));
+            if d.has_remaining && ready {
+                body = body.push(btn("换线重试", start, false));
+            } else if d.failure.is_some() && !d.has_remaining {
+                body = body.push(hint("已尝试所有可用线路。"));
+            }
+        } else if ready {
+            body = body.push(btn("开始下载", start, true));
         }
-        page.push(foot("第三方节点可以看到公开仓库路径和文件名。GitBoost 不支持带凭据、Token、查询参数或片段的地址。")).into()
+        if !ready && self.core_error.is_none() && !waiting {
+            body = body
+                .push(hint("自动线路池中还没有可用线路"))
+                .push(self.test_button("先检测线路"));
+            if let Some((n, total)) = self.progress {
+                body = body
+                    .push(iced::widget::progress_bar(0.0..=total.max(1) as f32, n as f32).girth(3));
+            }
+        }
+        body.push(hint(
+            "第三方节点可见仓库路径和文件名。请勿粘贴带凭据或 Token 的地址。",
+        ))
+        .into()
     }
 
     fn diagnostics(&self, s: &AppSnapshot) -> View<'_> {
@@ -970,7 +958,7 @@ impl App {
         };
         let mut page = column![
             header(
-                "环境诊断",
+                "诊断与恢复",
                 "检查 Git 路径、配置、URL 重写冲突和显式 pushurl，报告会自动脱敏。",
                 btn("运行诊断", check.clone(), true)
             ),
@@ -1045,7 +1033,23 @@ impl App {
                     .style(panel),
                 );
         }
-        page.into()
+        page.push(section(
+            "数据与恢复",
+            if self.services.system_git {
+                "恢复将移除系统 Git 中的 GitBoost 包含项，不修改仓库 remote。"
+            } else {
+                "恢复只清空独立配置的重写规则，不修改仓库 remote。"
+            },
+            space(),
+        ))
+        .push(
+            row![
+                btn("清理日志", self.idle(Job::Clear), false),
+                btn("恢复 Git 配置", self.idle(Job::Restore), false)
+            ]
+            .spacing(8),
+        )
+        .into()
     }
 
     fn logs(&self, s: &AppSnapshot) -> View<'_> {
@@ -1160,10 +1164,6 @@ impl App {
     }
 
     fn settings(&self, s: &AppSnapshot) -> View<'_> {
-        #[cfg(any(windows, target_os = "macos"))]
-        let export = self.busy.is_none().then_some(Message::Pick(Picker::Export));
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let export = self.idle(Job::Export(None));
         const INTERVALS: [(&str, u32); 6] = [
             ("关闭", 0),
             ("每小时", 60),
@@ -1218,9 +1218,9 @@ impl App {
             "允许本机 MCP 客户端通过 http://127.0.0.1:{}/mcp 添加公开仓库。",
             self.services.mcp_port()
         );
-        let mut page = column![
+        let page = column![
             header(
-                "设置",
+                "常规",
                 "GitBoost 不上传使用数据，节点、健康状态和诊断日志均保存在本机。",
                 btn(
                     "保存设置",
@@ -1267,20 +1267,44 @@ impl App {
                     .style(select_style)
                     .into()
             ),
-            section(
-                "自定义节点",
-                "添加并管理自己的代理地址，系统节点由 GitBoost 维护。",
-                row![
-                    btn(
-                        "添加节点",
-                        self.busy.is_none().then_some(Message::AddNodes),
-                        false
-                    ),
-                    self.test_button("检测线路")
-                ]
-                .spacing(8)
-            )
         ];
+        page.push(
+            row![
+                link(
+                    "DiscoverBox",
+                    Message::Run(Job::Link("https://github.com/DiscoverBox"))
+                ),
+                link("第三方许可", Message::Notices)
+            ]
+            .spacing(10)
+            .padding(padding::top(16)),
+        )
+        .push(foot(if self.services.system_git {
+            "GitBoost · 系统 Git 配置"
+        } else {
+            "GitBoost · 独立配置，不影响系统 Git"
+        }))
+        .into()
+    }
+
+    fn nodes(&self, s: &AppSnapshot) -> View<'_> {
+        #[cfg(any(windows, target_os = "macos"))]
+        let export = self.busy.is_none().then_some(Message::Pick(Picker::Export));
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let export = self.idle(Job::Export(None));
+        let mut page = column![header(
+            "节点管理",
+            "添加并管理自己的代理地址，系统节点由 GitBoost 维护。",
+            row![
+                btn(
+                    "添加节点",
+                    self.busy.is_none().then_some(Message::AddNodes),
+                    false
+                ),
+                self.test_button("检测线路")
+            ]
+            .spacing(8)
+        )];
         let custom = s
             .nodes
             .iter()
@@ -1350,30 +1374,86 @@ impl App {
             )
             .padding(padding::top(8)),
         )
-        .push(section(
-            "数据与恢复",
-            if self.services.system_git {
-                "恢复将移除系统 Git 中的 GitBoost 包含项，不修改仓库 remote。"
-            } else {
-                "恢复只清空独立配置的重写规则，不修改仓库 remote。"
-            },
-            space(),
-        ))
-        .push(
-            row![
-                btn("导出自定义节点", export, false),
-                btn("清理日志", self.idle(Job::Clear), false),
-                btn("恢复 Git 配置", self.idle(Job::Restore), false)
-            ]
-            .spacing(8),
-        )
-        .push(link("第三方许可", Message::Notices))
-        .push(foot(if self.services.system_git {
-            "GitBoost　　系统 Git · 无账号 · 无遥测"
-        } else {
-            "GitBoost　　独立数据目录 · 无账号 · 无遥测"
-        }))
+        .push(btn("导出自定义节点", export, false))
         .into()
+    }
+
+    fn discovery_notice(&self, s: &AppSnapshot) -> View<'static> {
+        let mut body = column![
+                    label("GitBoost 会通过第三方节点匿名检测清单外的仓库，不使用你的 GitHub 登录凭据。节点可能获知仓库名称，包括私有仓库名称。", 14),
+                    hint("第三方节点可见仓库路径和传输内容。请只加速公开仓库。"),
+                    hint("请保持 GitBoost 在后台运行。若异常退出后 Git 无法访问，请重启 GitBoost。"),
+                    hint(if self.services.system_git {"规则和 Trace2 监听会写入系统 Git 配置，影响终端和其他 Git 客户端。"} else {"仅写入独立配置，不影响系统 Git。"})
+                ].spacing(12);
+        if let Some(warning) = &s.environment.discovery_warning {
+            body = body.push(hint(warning).color(RED));
+        }
+        body.into()
+    }
+
+    fn main_modal<'a>(&'a self, dialog: &'a MainDialog, s: &AppSnapshot, max_height: f32) -> View<'a> {
+        let completed = self.download.as_ref().is_some_and(|d| d.failure.is_none())
+            && !matches!(self.busy, Some(Job::Download(..)));
+        let (title, body, action): (&str, View, View) = match dialog {
+            MainDialog::Download => (
+                "文件下载",
+                self.downloads(s),
+                btn("完成", Message::CloseMainDialog, false),
+            ),
+            MainDialog::Consent if !s.settings.discovery_requested() => {
+                let scope = if s.settings.route_scope == RouteScope::Global {
+                    "当前是全局加速，所有 GitHub HTTPS 读取都会经过第三方节点。"
+                } else {
+                    "当前只加速清单中的公开仓库。"
+                };
+                let body = column![
+                    label("第三方加速节点可以看到被访问的仓库路径和传输内容。请只使用公开仓库，勿传输私有内容或敏感信息。", 14),
+                    hint(scope),
+                    hint(if self.services.system_git {"开启后将向系统 Git 注册规则和 Trace2 监听，影响终端及其他 Git 客户端。"}else{"本次确认仅用于独立配置，写入的配置不会作用于系统 Git。"})
+                ].spacing(12);
+                (
+                    "首次开启加速",
+                    body.into(),
+                    btn("了解并开启加速", self.idle(Job::Consent), true),
+                )
+            }
+            MainDialog::Consent => {
+                let (title, job) = ("开启加速与自动发现", Job::Consent);
+                (
+                    title,
+                    self.discovery_notice(s),
+                    btn("了解并开启", self.idle(job), true),
+                )
+            }
+            MainDialog::Conflict(target) => (
+                "Git Trace2 已被其他工具使用",
+                hint(format!(
+                    "当前目标为 {target}。可保留原目标，或将当前配置切换到 GitBoost。"
+                ))
+                .into(),
+                btn("切换到 GitBoost", self.idle(Job::ReplaceTrace), true),
+            ),
+        };
+        let mut actions = row![space().width(Fill)].spacing(8);
+        if matches!(dialog, MainDialog::Conflict(_)) {
+            actions = actions.push(btn("保留原配置", self.idle(Job::Restore), false));
+        } else if !matches!(dialog, MainDialog::Download) {
+            actions = actions.push(btn("取消", Message::CloseMainDialog, false));
+        }
+        let mut content = column![
+            row![
+                bold(title, 17).width(Fill),
+                link("关闭", Message::CloseMainDialog)
+            ]
+            .align_y(Center),
+            container(scrollable(container(body).padding(padding::right(8))))
+                .max_height(max_height)
+        ]
+        .spacing(16);
+        if !matches!(dialog, MainDialog::Download) || completed {
+            content = content.push(actions.push(action));
+        }
+        container(content).width(340).padding(18).style(card).into()
     }
 
     fn modal<'a>(&'a self, dialog: &'a Dialog, s: &AppSnapshot) -> View<'a> {
@@ -1400,56 +1480,20 @@ impl App {
                     false,
                 ),
             ),
-            Dialog::Consent if !s.settings.discovery_requested() => {
-                let scope = if s.settings.route_scope == RouteScope::Global {
-                    "当前是全局加速，所有 GitHub HTTPS 读取都会经过第三方节点。"
-                } else {
-                    "当前只加速清单中的公开仓库。"
-                };
-                let body = column![
-                    label("第三方加速节点可以看到被访问的仓库路径和传输内容。请只使用公开仓库，勿传输私有内容或敏感信息。", 14),
-                    hint(scope),
-                    hint(if self.services.system_git {"开启后将向系统 Git 注册规则和 Trace2 监听，影响终端及其他 Git 客户端。"}else{"本次确认仅用于独立配置，写入的配置不会作用于系统 Git。"})
-                ].spacing(12);
-                (
-                    "首次开启加速",
-                    body.into(),
-                    btn("了解并开启加速", self.idle(Job::Consent), true),
-                )
-            }
-            Dialog::Discovery | Dialog::Consent => {
-                let mut body = column![
-                    label("GitBoost 会通过第三方节点匿名检测清单外的仓库，不使用你的 GitHub 登录凭据。节点可能获知仓库名称，包括私有仓库名称。", 14),
-                    hint("第三方节点可见仓库路径和传输内容。请只加速公开仓库。"),
-                    hint("请保持 GitBoost 在后台运行。若异常退出后 Git 无法访问，请重启 GitBoost。"),
-                    hint(if self.services.system_git {"规则和 Trace2 监听会写入系统 Git 配置，影响终端和其他 Git 客户端。"} else {"仅写入独立配置，不影响系统 Git。"})
-                ].spacing(12);
-                if let Some(warning) = &s.environment.discovery_warning {
-                    body = body.push(hint(warning).color(RED));
-                }
-                let (title, job) = if matches!(dialog, Dialog::Consent) {
-                    ("开启加速与自动发现", Job::Consent)
-                } else if s.settings.route_scope == RouteScope::Global {
+            Dialog::Discovery => {
+                let (title, job) = if s.settings.route_scope == RouteScope::Global {
                     ("切换到清单并开启自动发现？", Job::ConfirmAllowlist)
                 } else {
                     ("开启自动发现公开仓库？", Job::Discovery(true))
                 };
                 (
                     title,
-                    container(scrollable(body.padding(padding::right(16))))
+                    container(scrollable(container(self.discovery_notice(s)).padding(padding::right(16))))
                         .max_height(235)
                         .into(),
                     btn("了解并开启", self.idle(job), true),
                 )
             }
-            Dialog::Conflict(target) => (
-                "Git Trace2 已被其他工具使用",
-                hint(format!(
-                    "当前目标为 {target}。可保留原目标，或将当前配置切换到 GitBoost。"
-                ))
-                .into(),
-                btn("切换到 GitBoost", self.idle(Job::ReplaceTrace), true),
-            ),
             Dialog::Import { editor, feedback } => {
                 let field = text_editor(editor)
                     .id("node-import")
@@ -1535,11 +1579,7 @@ impl App {
                 ("管理节点", body.into(), btn("保存", save, true))
             }
         };
-        let cancel = if matches!(dialog, Dialog::Conflict(_)) {
-            btn("保留现有 Trace2", self.idle(Job::Restore), false)
-        } else {
-            btn("取消", Message::Cancel, false)
-        };
+        let cancel = btn("取消", Message::Cancel, false);
         let actions = row![];
         #[cfg(any(windows, target_os = "macos"))]
         let actions = if matches!(dialog, Dialog::Import { .. }) {

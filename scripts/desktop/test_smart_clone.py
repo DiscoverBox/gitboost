@@ -59,6 +59,7 @@ class SmartHttp(unittest.TestCase):
         self.calls = []
         self.reports = []
         self.routes = ['good']
+        self.drop_plan = False
         self.drop_report = False
         self.allow = True
         self.started = threading.Event()
@@ -204,7 +205,7 @@ exec "{self.git}" -c http.sslCAInfo="{home}/cert" "$@"
                 return
             with sock, sock.makefile('rwb') as f:
                 request = recv(f)
-                if request != dict(request='planClone', repository=REPO):
+                if self.drop_plan or request != dict(request='planClone', repository=REPO):
                     continue
                 nodes = [dict(id=r, name=r, enabled=True, builtIn=False,
                               rewriteBase=f'https://127.0.0.1:{self.port}/{r}/https://github.com/')
@@ -223,6 +224,14 @@ exec "{self.git}" -c http.sslCAInfo="{home}/cert" "$@"
     def clone(self, *args, timeout=15):
         return subprocess.run([self.home / 'git', *args], env=self.env, cwd=self.home, timeout=timeout,
                               capture_output=True, text=True)
+
+    def test_interrupted_plan_never_falls_back_to_native_git(self):
+        self.drop_plan = True
+        result = self.clone('clone', REPO)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('未收到有效的克隆计划', result.stderr)
+        self.assertFalse(self.reports)
+        self.assertFalse(self.calls)
 
     def test_retry(self):
         self.routes = ['503', '429', 'good']

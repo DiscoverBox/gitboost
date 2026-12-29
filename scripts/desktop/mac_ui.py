@@ -34,7 +34,7 @@ def windows(pid):
 
 
 def main_window(layer, bounds):
-    return layer == 0 and bounds['Width'] > 800 and bounds['Height'] > 500
+    return layer == 0 and bounds['Height'] >= 500 and (375 <= bounds['Width'] <= 385 or bounds['Width'] >= 800)
 
 
 def visible(pid):
@@ -70,7 +70,7 @@ def picker(pid):
         bounds = w['kCGWindowBounds']
         if bounds['Width'] < 320 or bounds['Height'] < 180 or not w.get('kCGWindowAlpha', 1):
             continue
-        if (w['kCGWindowOwnerPID'] == pid and (w['kCGWindowLayer'] > 0 or bounds['Width'] < 900)
+        if (w['kCGWindowOwnerPID'] == pid and not main_window(w['kCGWindowLayer'], bounds)
                 or 'openandsavepanel' in w.get('kCGWindowOwnerName', '').replace(' ', '').lower()):
             return True
     return False
@@ -154,7 +154,7 @@ def focus(pid):
             raise RuntimeError("AppKit did not register the application")
     app.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
     time.sleep(.4)
-    click(pid, 380, 89)
+    click(pid, 160, 86)
     time.sleep(.4)
 
 
@@ -210,7 +210,7 @@ def diagnosis(pid):
 
 def capture(pid, tag):
     for w in q.CGWindowListCopyWindowInfo(q.kCGWindowListOptionOnScreenOnly, q.kCGNullWindowID):
-        if w['kCGWindowOwnerPID'] == pid and w['kCGWindowLayer'] == 0 and w['kCGWindowBounds']['Width'] > 800:
+        if w['kCGWindowOwnerPID'] == pid and main_window(w['kCGWindowLayer'], w['kCGWindowBounds']):
             path = Path(__file__).resolve().parents[2] / f'{tag}.png'
             subprocess.run(['screencapture', '-x', '-o', '-l', str(w['kCGWindowNumber']), str(path)], timeout=8)
             break

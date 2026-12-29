@@ -83,15 +83,7 @@ pub enum RouteScope {
     Global,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum NodeStatus {
-    Untested,
-    Available,
-    Slow,
-    Incompatible,
-    Unavailable,
-}
+pub use gitboost_core::NodeStatus;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

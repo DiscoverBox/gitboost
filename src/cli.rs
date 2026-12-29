@@ -38,7 +38,6 @@ fn run() -> Result<i32, String> {
         .flatten();
     // parse() intentionally treats invalid clone syntax as passthrough. Surface
     // loader failures separately without loading the core for other commands.
-    #[cfg(feature = "protected-core")]
     if let Some(error) = gitboost_core::load_error() {
         return Err(error);
     }
@@ -77,6 +76,9 @@ fn run() -> Result<i32, String> {
                 return pass();
             }
             Ok(reply) => reply,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                return Err(error.to_string());
+            }
             Err(_) if !explicit => return pass(),
             Err(_) => return Err(
                 "请启动 GitBoost 并开启加速和智能重试。若本机路由失效，请在设置中恢复 Git 配置。"
@@ -117,10 +119,10 @@ fn run() -> Result<i32, String> {
             exit = 130;
             outcome = Outcome::Cancelled;
         }
-        let denied = discovered && outcome == Outcome::Denied;
-        index = if denied { nodes.len() } else { index + 1 };
-        let finished =
-            node.is_none() || (!outcome.retry() && !denied) || (index >= nodes.len() && !direct);
+        let decision =
+            gitboost_core::next_attempt(outcome, index, nodes.len(), discovered, direct)?;
+        let finished = exit == 0 || decision.next.is_none();
+        index = decision.next.unwrap_or(nodes.len());
         let proceed = control::report(
             &socket,
             Attempt {
@@ -442,7 +444,7 @@ impl CloneArgs {
             Ok((
                 exit,
                 if node.is_some() {
-                    classify(&tail)
+                    gitboost_core::classify_clone(&tail)?
                 } else {
                     Outcome::Unknown
                 },
@@ -573,100 +575,6 @@ fn stream(cmd: &mut Command) -> Result<(i32, Vec<u8>), String> {
     Ok((exit, reader.join().unwrap_or_default()))
 }
 
-fn classify(tail: &[u8]) -> Outcome {
-    let text = String::from_utf8_lossy(tail).to_ascii_lowercase();
-    let mut outcome = Outcome::Unknown;
-    for line in text.split(['\r', '\n']) {
-        if line.starts_with("fatal: could not read username for '")
-            || line.starts_with("fatal: authentication failed for '")
-            || (line.starts_with("fatal: repository '") && line.ends_with("' not found"))
-        {
-            return Outcome::Denied;
-        }
-        if ((line.starts_with("fatal: ") || line.starts_with("error: "))
-            && (line.contains("no space left on device")
-                || line.contains("permission denied")
-                || line.contains("disk quota exceeded")))
-            || line.starts_with("fatal: remote branch ")
-            || line.starts_with("fatal: unable to create ")
-            || line.starts_with("fatal: cannot create ")
-            || line.starts_with("error: unable to write ")
-            || line.starts_with("fatal: write error:")
-        {
-            return Outcome::Local;
-        }
-        let reason = if let Some(s) = line
-            .strip_prefix("fatal: unable to access '")
-            .and_then(|s| s.split_once("': ").map(|(_, r)| r))
-        {
-            s
-        } else if let Some(s) = line.strip_prefix("error: rpc failed; ") {
-            s
-        } else if matches!(
-            line,
-            "fatal: early eof"
-                | "fatal: the remote end hung up unexpectedly"
-                | "fetch-pack: unexpected disconnect while reading sideband packet"
-        ) {
-            if outcome == Outcome::Unknown {
-                outcome = Outcome::Transport
-            }
-            continue;
-        } else {
-            continue;
-        };
-        let code = reason
-            .strip_prefix("the requested url returned error: ")
-            .or_else(|| reason.strip_prefix("http "))
-            .and_then(|s| s.split_whitespace().next());
-        match code {
-            Some("401" | "403" | "404") => return Outcome::Denied,
-            Some("429") => return Outcome::Limited,
-            Some("502" | "503" | "504") => outcome = Outcome::Transport,
-            Some(_) => return Outcome::Unknown,
-            None if reason.contains("operation too slow") => return Outcome::Slow,
-            None if [
-                "ssl certificate",
-                "tls",
-                "ssl connect",
-                "certificate verify",
-                "ssl peer",
-                "schannel:",
-                "ssl_error",
-                "curl 60 ",
-            ]
-            .iter()
-            .any(|p| reason.contains(p)) =>
-            {
-                outcome = Outcome::Tls
-            }
-            None if [
-                "timed out",
-                "timeout was reached",
-                "could not resolve host",
-                "failed to connect",
-                "connection reset",
-                "connection refused",
-                "empty reply from server",
-                "transfer closed",
-                "recv failure",
-                "send failure",
-                "curl 18 ",
-                "curl 28 ",
-                "curl 56 ",
-                "curl 92 ",
-            ]
-            .iter()
-            .any(|p| reason.contains(p)) =>
-            {
-                outcome = Outcome::Transport
-            }
-            _ => (),
-        }
-    }
-    outcome
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -742,20 +650,70 @@ mod tests {
 
     #[test]
     fn only_trusted_transport_diagnostics_can_retry() {
-        for (message,outcome) in [
-            ("error: RPC failed; curl 28 Operation too slow. Less than 51200 bytes/sec transferred the last 30 seconds", Outcome::Slow),
-            ("fatal: unable to access 'https://host/a': Connection timed out", Outcome::Transport),
-            ("fatal: unable to access 'https://host/a': Could not resolve host: host",Outcome::Transport),
-            ("fatal: unable to access 'https://host/a': SSL certificate problem: unknown CA",Outcome::Tls),
-            ("error: RPC failed; HTTP 429 curl 22",Outcome::Limited),
-            ("error: RPC failed; HTTP 504 curl 22",Outcome::Transport),
-            ("fatal: unable to access 'https://host/a': The requested URL returned error: 401",Outcome::Denied),
-            ("fatal: unable to access 'https://host/a': The requested URL returned error: 500",Outcome::Unknown),
-            ("remote: error: RPC failed; curl 28 Operation too slow",Outcome::Unknown),
-            ("fatal: unable to access 'https://host/timeout-TLS': unknown",Outcome::Unknown),
-            ("fatal: Remote branch timeout not found in upstream origin",Outcome::Local),
-            ("fatal: write error: No space left on device\nfatal: early EOF",Outcome::Local),
-        ] {assert_eq!(classify(message.as_bytes()),outcome,"{message}")}
+        for code in [401, 403, 404, 429, 500, 502, 503, 504] {
+            let expected = match code {
+                401 | 403 | 404 => Outcome::Denied,
+                429 => Outcome::Limited,
+                500 => Outcome::Unknown,
+                _ => Outcome::Transport,
+            };
+            let tail = [
+                b"\xffremote: fatal: early EOF\r".as_slice(),
+                format!("error: RPC failed; HTTP {code}").as_bytes(),
+            ]
+            .concat();
+            assert_eq!(gitboost_core::classify_clone(&tail).unwrap(), expected);
+        }
+        for (message, outcome) in [
+            (
+                "error: RPC failed; curl 28 Operation too slow. Less than 51200 bytes/sec transferred the last 30 seconds",
+                Outcome::Slow,
+            ),
+            (
+                "fatal: unable to access 'https://host/a': Connection timed out",
+                Outcome::Transport,
+            ),
+            (
+                "fatal: unable to access 'https://host/a': Could not resolve host: host",
+                Outcome::Transport,
+            ),
+            (
+                "fatal: unable to access 'https://host/a': SSL certificate problem: unknown CA",
+                Outcome::Tls,
+            ),
+            ("error: RPC failed; HTTP 429 curl 22", Outcome::Limited),
+            ("error: RPC failed; HTTP 504 curl 22", Outcome::Transport),
+            (
+                "fatal: unable to access 'https://host/a': The requested URL returned error: 401",
+                Outcome::Denied,
+            ),
+            (
+                "fatal: unable to access 'https://host/a': The requested URL returned error: 500",
+                Outcome::Unknown,
+            ),
+            (
+                "remote: error: RPC failed; curl 28 Operation too slow",
+                Outcome::Unknown,
+            ),
+            (
+                "fatal: unable to access 'https://host/timeout-TLS': unknown",
+                Outcome::Unknown,
+            ),
+            (
+                "fatal: Remote branch timeout not found in upstream origin",
+                Outcome::Local,
+            ),
+            (
+                "fatal: write error: No space left on device\nfatal: early EOF",
+                Outcome::Local,
+            ),
+        ] {
+            assert_eq!(
+                gitboost_core::classify_clone(message.as_bytes()).unwrap(),
+                outcome,
+                "{message}"
+            )
+        }
     }
 
     #[test]

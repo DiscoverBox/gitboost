@@ -1,6 +1,6 @@
 use crate::{
     git::{self, RepositoryProbeStatus},
-    importer::{normalize_repository_url, normalize_rewrite_base},
+    importer::normalize_rewrite_base,
     models::NodeDefinition,
 };
 use axum::{
@@ -65,7 +65,11 @@ impl Discovery {
         self.cache.lock().remove(repository);
     }
 
-    pub(crate) async fn readable(&self, repository: String, redirect: bool) -> bool {
+    pub(crate) async fn readable(
+        &self,
+        repository: String,
+        redirect: bool,
+    ) -> Result<bool, String> {
         // Share one probe per repository. Never hold the cache lock across Git.
         let entry = {
             let mut cache = self.cache.lock();
@@ -85,13 +89,16 @@ impl Discovery {
         };
         let result = entry
             .get_or_try_init(|| async {
-                let permit = PROBES.try_acquire()?;
+                let permit = PROBES.try_acquire().map_err(|_| None)?;
                 let node = self.node.clone();
                 let probe = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     git::probe_repository_with_timeout(&node, &repository, PROBE_TIMEOUT)
                 })
                 .await;
+                if let Ok(Err(git::GitFailure::Core(error))) = probe {
+                    return Err(Some(error));
+                }
                 let transport_failure = matches!(probe, Ok(Err(git::GitFailure::Transport(_))));
                 if transport_failure {
                     if let (Some(notify), Some(id)) =
@@ -100,7 +107,7 @@ impl Discovery {
                         notify(id, !redirect);
                     }
                 }
-                Ok::<_, tokio::sync::TryAcquireError>(CacheEntry {
+                Ok::<_, Option<String>>(CacheEntry {
                     last_redirect: matches!(probe, Ok(Ok(RepositoryProbeStatus::Readable)))
                         .then(|| Mutex::new(None)),
                     checked_at: Instant::now(),
@@ -120,18 +127,13 @@ impl Discovery {
             if redirect {
                 *at.lock() = Some(Utc::now());
             }
-            return true;
+            return Ok(true);
         }
-        false
+        if let Err(Some(error)) = result {
+            return Err(error);
+        }
+        Ok(false)
     }
-}
-
-fn repository_path(path: &str) -> Option<String> {
-    let original = format!("https://github.com/{path}");
-    let repository = normalize_repository_url(&original).ok()?;
-    // Keep Git's original spelling, but reject paths changed by URL normalization.
-    (original == repository || Some(original.as_str()) == repository.strip_suffix(".git"))
-        .then_some(repository)
 }
 
 fn redirect_to(status: StatusCode, location: String) -> Response {
@@ -146,48 +148,30 @@ fn redirect_to(status: StatusCode, location: String) -> Response {
 }
 
 async fn redirect(State(state): State<Arc<Discovery>>, method: Method, uri: Uri) -> Response {
-    let Some(path) = uri.path().strip_prefix('/') else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    // Git LFS also expands insteadOf. Its API (including POST /objects/batch)
-    // always belongs to GitHub. 307 preserves the method and body on the client.
-    if let Some((repo, resource)) = path.split_once("/info/lfs/") {
-        if repository_path(repo).is_none()
-            || !resource.split('/').all(|part| {
-                !matches!(part, "" | "." | "..")
-                    && part
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
-            })
-        {
-            return StatusCode::BAD_REQUEST.into_response();
+    use gitboost_core::Route;
+    let path = uri.path_and_query().map_or("", |v| v.as_str());
+    let base = match gitboost_core::route_request(method == Method::GET, uri.path(), uri.query()) {
+        Ok((Route::Lfs, _)) => {
+            return redirect_to(
+                StatusCode::TEMPORARY_REDIRECT,
+                format!("https://github.com{path}"),
+            );
         }
-        return redirect_to(
-            StatusCode::TEMPORARY_REDIRECT,
-            format!(
-                "https://github.com{}",
-                uri.path_and_query().unwrap().as_str()
-            ),
-        );
-    }
-    if method != Method::GET {
-        return StatusCode::METHOD_NOT_ALLOWED.into_response();
-    }
-    let Some(path) = path.strip_suffix("/info/refs") else {
-        return StatusCode::NOT_FOUND.into_response();
+        Ok((Route::NotFound, _)) => return StatusCode::NOT_FOUND.into_response(),
+        Ok((Route::Method, _)) => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
+        Ok((Route::Invalid, _)) => return StatusCode::BAD_REQUEST.into_response(),
+        Ok((Route::Write, _)) => "https://github.com/",
+        Ok((Route::Read, repo)) => match state.readable(repo, true).await {
+            Ok(true) => &state.node.rewrite_base,
+            Ok(false) => "https://github.com/",
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        },
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    let Some(query @ ("service=git-upload-pack" | "service=git-receive-pack")) = uri.query() else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let Some(repository) = repository_path(path) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let base = if query == "service=git-upload-pack" && state.readable(repository, true).await {
-        &state.node.rewrite_base
-    } else {
-        "https://github.com/"
-    };
-    redirect_to(StatusCode::FOUND, format!("{base}{path}/info/refs?{query}"))
+    redirect_to(
+        StatusCode::FOUND,
+        format!("{base}{}", path.trim_start_matches('/')),
+    )
 }
 
 // Each listener owns one verified node and its cache. Replacing the listener
@@ -204,11 +188,33 @@ impl DiscoveryRouter {
         &self.state.node
     }
 
-    pub fn failed_read(&self, trace: &crate::models::CompletedTrace) -> Option<String> {
-        let path = trace
+    pub fn failed_read(
+        &self,
+        trace: &crate::models::CompletedTrace,
+    ) -> Result<Option<String>, String> {
+        let Some(path) = trace
             .effective_url
-            .strip_prefix(&format!("http://127.0.0.1:{}/", self.port))?;
-        let repository = repository_path(path.strip_suffix('/').unwrap_or(path))?;
+            .strip_prefix(&format!("http://127.0.0.1:{}/", self.port))
+        else {
+            return Ok(None);
+        };
+        let path = path.strip_suffix('/').unwrap_or(path);
+        let (kind, repository) = gitboost_core::route_request(
+            true,
+            &format!("/{path}/info/refs"),
+            Some("service=git-upload-pack"),
+        )?;
+        if kind != gitboost_core::Route::Read {
+            return Ok(None);
+        }
+        Ok(self.invalidate_redirect(trace, repository))
+    }
+
+    fn invalidate_redirect(
+        &self,
+        trace: &crate::models::CompletedTrace,
+        repository: String,
+    ) -> Option<String> {
         let mut cache = self.state.cache.lock();
         let entry = cache.get(&repository)?.get()?;
         let redirected = (*entry.last_redirect.as_ref()?.lock())?;
@@ -324,7 +330,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let read = |url: &str| rt.block_on(state.readable(url.to_owned(), true));
+        let read = |url: &str| rt.block_on(state.readable(url.to_owned(), true)).unwrap();
         // The empty repository has no HEAD. A real commit changes the upstream,
         // but the cached negative answer must hold until expiration.
         assert!(!read(key));
@@ -349,15 +355,17 @@ mod tests {
                 .checked_at -= CACHE_TTL;
         };
         expire();
-        assert!(rt.block_on(state.readable(key.to_owned(), false)));
-        assert!(state.cache.lock()[key]
-            .get()
-            .unwrap()
-            .last_redirect
-            .as_ref()
-            .unwrap()
-            .lock()
-            .is_none());
+        assert!(rt.block_on(state.readable(key.to_owned(), false)).unwrap());
+        assert!(
+            state.cache.lock()[key]
+                .get()
+                .unwrap()
+                .last_redirect
+                .as_ref()
+                .unwrap()
+                .lock()
+                .is_none()
+        );
         assert!(read(key));
         std::fs::rename(&repo, dir.path().join("offline")).unwrap();
         assert!(read(key));
@@ -432,17 +440,19 @@ mod tests {
             trace
         };
         let failed_direct = failed("visible-private");
-        assert_eq!(router.failed_read(&failed_direct), None);
+        assert_eq!(router.failed_read(&failed_direct).unwrap(), None);
         let failed_mirror = failed("visible");
-        assert_eq!(router.failed_read(&failed_mirror), Some(node.id));
-        assert_eq!(router.failed_read(&failed_mirror), None);
-        assert!(!router
-            .state
-            .cache
-            .lock()
-            .contains_key("https://github.com/org/visible.git"));
+        assert_eq!(router.failed_read(&failed_mirror).unwrap(), Some(node.id));
+        assert_eq!(router.failed_read(&failed_mirror).unwrap(), None);
+        assert!(
+            !router
+                .state
+                .cache
+                .lock()
+                .contains_key("https://github.com/org/visible.git")
+        );
         assert_eq!(
-            router.failed_read(&failed("visible")),
+            router.failed_read(&failed("visible")).unwrap(),
             None,
             "burst must be coalesced"
         );

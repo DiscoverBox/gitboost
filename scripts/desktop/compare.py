@@ -86,20 +86,28 @@ def screen(pid, tag):
         print("Screenshot unavailable:", error)
 
 
-def toggle(pid, name, expected):
+def open_settings(ui, pid):
     ui.focus(pid)
-    ui.click(pid, 60, 329)
-    time.sleep(1)
+    assert abs(ui.logical_width(pid) - 380) < 2, 'expected the compact window'
+    ui.click(pid, 340, 56)
+    wait_for(lambda: len(ui.visible(pid)) == 2 and ui.logical_width(pid) >= 800,
+             'separate settings window')
+    time.sleep(.5)
+
+
+def toggle(pid, name, expected):
+    open_settings(ui, pid)
     screen(pid, name + ('-enable' if expected else '-disable'))
     width = ui.logical_width(pid)
-    inset = 34 if width <= 1080 else 54
-    if width <= 948:
-        inset = 22
+    inset = 22 if width <= 908 else 34 if width <= 1040 else 54
     ui.click(pid, -inset - 22, 279)
     time.sleep(1.5)
     if bool(ui.startup(name)) != expected:
         screen(pid, name + '-unexpected')
     wait_for(lambda: bool(ui.startup(name)) == expected, 'login switch')
+    ui.close(pid)
+    wait_for(lambda: len(ui.visible(pid)) == 1 and abs(ui.logical_width(pid) - 380) < 2,
+             'independent settings close')
 
 
 def login_check(proc, name, exe, result):

@@ -10,7 +10,7 @@ use std::{
 };
 
 pub const SOCKET: &str = "control.sock";
-pub const MAX_MIRRORS: usize = 3;
+pub use gitboost_core::{MAX_MIRRORS, Outcome};
 const MAX_FRAME: usize = 16 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -30,29 +30,6 @@ pub enum Plan {
         discovered: bool,
         allow_direct: bool,
     },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Outcome {
-    Success,
-    Slow,
-    Transport,
-    Tls,
-    Limited,
-    Denied,
-    Local,
-    Cancelled,
-    Unknown,
-}
-
-impl Outcome {
-    pub fn recheck(self) -> bool {
-        matches!(self, Self::Slow | Self::Transport | Self::Tls)
-    }
-    pub fn retry(self) -> bool {
-        self.recheck() || self == Self::Limited
-    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -121,8 +98,16 @@ pub fn request_plan(root: &Path, repository: String) -> io::Result<(Socket, Plan
     )?;
     socket.set_write_timeout(Some(Duration::from_secs(1)))?;
     socket.set_read_timeout(Some(Duration::from_secs(5)))?;
-    send(&socket, &Request::PlanClone { repository })?;
-    let plan = receive(&socket, false)?;
+    // Connected but no valid decision is different from an offline desktop.
+    // An interrupted plan must not start a transfer via transparent passthrough.
+    let plan = send(&socket, &Request::PlanClone { repository })
+        .and_then(|_| receive(&socket, false))
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "未收到有效的克隆计划，请检查 GitBoost 和核心库状态。",
+            )
+        })?;
     socket.set_read_timeout(Some(Duration::from_secs(2)))?;
     Ok((socket, plan))
 }
@@ -138,9 +123,15 @@ fn serve(app: impl Desktop, socket: Socket, runtime: tokio::runtime::Handle) -> 
     let Request::PlanClone { repository } = receive(&socket, false)? else {
         return Ok(());
     };
+    let decision_error = |error: String| {
+        if let Some(core_error) = gitboost_core::load_error() {
+            app.error(core_error);
+        }
+        io::Error::other(error)
+    };
     let plan = runtime
         .block_on(app.core().plan_clone(&repository))
-        .map_err(io::Error::other)?;
+        .map_err(decision_error)?;
     send(&socket, &plan)?;
     let (id, nodes, discovered, direct) = match &plan {
         Plan::Passthrough => return Ok(()),
@@ -166,20 +157,24 @@ fn serve(app: impl Desktop, socket: Socket, runtime: tokio::runtime::Handle) -> 
             break;
         }
         total = total.saturating_add(result.duration_ms);
-        if discovered && result.outcome == Outcome::Denied {
-            next = nodes.len();
-        } else {
-            next += 1;
-        }
-        result.finished |= node.is_none()
-            || result.exit_code == 0
-            || (!result.outcome.retry() && !(result.outcome == Outcome::Denied && discovered))
-            || (next >= nodes.len() && !direct);
+        let decision =
+            gitboost_core::next_attempt(result.outcome, next, nodes.len(), discovered, direct)
+                .map_err(decision_error)?;
+        result.finished |= result.exit_code == 0 || decision.next.is_none();
+        next = decision.next.unwrap_or(nodes.len());
         let proceed = app
             .core()
-            .record_attempt(&repository, node, nodes.get(next), discovered, &result, total)
-            .map_err(io::Error::other)?;
-        if let Some(node) = node.filter(|_| result.outcome.recheck()) {
+            .record_attempt(
+                &repository,
+                node,
+                nodes.get(next),
+                discovered,
+                &result,
+                total,
+                decision,
+            )
+            .map_err(decision_error)?;
+        if let Some(node) = node.filter(|_| decision.recheck && result.exit_code != 0) {
             usage::start_recheck(app.clone(), node.id.clone(), true);
         }
         if !proceed {

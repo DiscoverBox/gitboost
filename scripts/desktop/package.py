@@ -230,7 +230,7 @@ def build():
         check_release_strings(filename, source.read_bytes())
         shutil.copy2(source, native / filename)
     OUTPUT.mkdir(exist_ok=True)
-    version = tomllib.loads((ROOT / 'Cargo.toml').read_text())['package']['version']
+    version = tomllib.loads((ROOT / 'Cargo.toml').read_text(encoding='utf-8'))['package']['version']
     return build_windows(version) if WIN else build_mac(version)
 
 
@@ -314,18 +314,31 @@ def check_installed_launch(exe):
         compare.screen(proc.pid, 'GitBoost-installed')
         if WIN:
             assert ui.client_fits(proc.pid), 'initial window cropped by display'
-        ui.focus(proc.pid)
-        ui.click(proc.pid, 60, 290)
+        compare.open_settings(ui, proc.pid)
+        ui.click(proc.pid, 60, 251)
         time.sleep(1)
-        compare.screen(proc.pid, 'GitBoost-diagnostics')
-        width = ui.logical_width(proc.pid)
-        inset = 22 if width <= 948 else 34 if width <= 1080 else 54
-        ui.click(proc.pid, -inset - 100, 409)
+        ui.capture(proc.pid, 'GitBoost-diagnostics')
+        # The Git version and configuration path above the picker can wrap.
+        from PIL import Image
+        with Image.open(ROOT / 'GitBoost-diagnostics.png') as image:
+            width = ui.logical_width(proc.pid)
+            scale = image.width / width
+            inset = 22 if width <= 908 else 34 if width <= 1040 else 54
+            x = width - inset - 95
+            offset = 29 if WIN else 0
+            rows = [y for y in range(round((360 - offset) * scale), round((450 - offset) * scale))
+                    if any(image.getpixel((col, y))[0] < 100
+                           for col in range(round((x - 20) * scale), round((x + 20) * scale)))]
+            assert rows, 'directory picker button missing'
+            ui.click(proc.pid, round(x), round(statistics.median(rows) / scale) + offset)
         compare.wait_for(lambda: ui.picker(proc.pid), 'native directory picker', 15)
         time.sleep(.8)
         ui.escape()
         compare.wait_for(lambda: not ui.picker(proc.pid), 'directory picker cancellation')
         time.sleep(.7)
+        ui.close(proc.pid)
+        compare.wait_for(lambda: len(ui.visible(proc.pid)) == 1 and abs(ui.logical_width(proc.pid) - 380) < 2,
+                         'close settings while keeping main window')
         ui.close(proc.pid)
         compare.wait_for(lambda: compare.check(proc, False), 'installed close to tray')
         assert ui.tray(proc.pid)

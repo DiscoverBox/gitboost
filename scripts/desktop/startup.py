@@ -23,8 +23,8 @@ def consent_button(pid):
     screen = Image.open(compare.ROOT / 'GitBoost-consent.png').convert('RGB')
     scale = screen.width / ui.logical_width(pid)
     pixels = []
-    for y in range(screen.height // 2, screen.height * 4 // 5):
-        for x in range(screen.width * 3 // 5, screen.width * 3 // 4):
+    for y in range(screen.height // 2, screen.height * 9 // 10):
+        for x in range(screen.width * 2 // 3, screen.width * 9 // 10):
             r, g, b = screen.getpixel((x, y))
             if r < 40 and 107 <= g <= 128 and 190 <= b < 218:
                 pixels.append((x, y))
@@ -83,9 +83,8 @@ def exercise(profile, work, hold):
         compare.wait_for(lambda: ui.visible(pid) and ui.tray(pid), 'installed app', 30)
         time.sleep(4)
         ui.focus(pid)
-        width = ui.logical_width(pid)
-        inset = 22 if width <= 948 else 34 if width <= 1080 else 54
-        ui.click(pid, -inset - 36, 121)
+        assert abs(ui.logical_width(pid) - 380) < 2
+        ui.click(pid, 190, 200)
         time.sleep(1.5)
         button = consent_button(pid)
         assert not state('health') and not state('settings')['consentAcknowledgedAt']
@@ -105,7 +104,10 @@ def exercise(profile, work, hold):
                              and resolve().startswith('http://127.0.0.1:'), 'first activation', 240)
             print('Cold activation completed with', len(state('health')), 'real probes')
             time.sleep(2)
-            ui.click(pid, 60, 134 + 39 * 4)
+            compare.open_settings(ui, pid)
+            width = ui.logical_width(pid)
+            inset = 22 if width <= 908 else 34 if width <= 1040 else 54
+            ui.click(pid, 60, 134 + 39 * 3)
             time.sleep(1)
             ui.click(pid, -inset - 36, 121)
             time.sleep(3)

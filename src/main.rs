@@ -30,21 +30,22 @@ const FONT: Font = Font::with_name("Helvetica Neue");
 const FONT: Font = Font::with_name("Microsoft YaHei UI");
 #[cfg(not(any(windows, target_os = "macos")))]
 const FONT: Font = Font::with_name("Noto Sans CJK SC");
-const DEFAULT_SIZE: Size = Size::new(1100., 760.);
-const MIN_SIZE: Size = Size::new(920., 640.);
+const MAIN_SIZE: Size = Size::new(380., 520.);
+const DEFAULT_SIZE: Size = Size::new(960., 660.);
+const MIN_SIZE: Size = Size::new(820., 580.);
 
 #[cfg(any(windows, test))]
-fn fit_window(work: Size) -> Size {
+fn fit_window(work: Size, target: Size) -> Size {
     // Reserve room for the system title bar, resize borders and a little space
     // between the frame and the edges of the desktop.
     Size::new(
-        (work.width - 32.).clamp(1., DEFAULT_SIZE.width),
-        (work.height - 64.).clamp(1., DEFAULT_SIZE.height),
+        (work.width - 32.).clamp(1., target.width),
+        (work.height - 64.).clamp(1., target.height),
     )
 }
 
 #[cfg(windows)]
-fn initial_window() -> (Size, window::Position) {
+fn initial_window(target: Size) -> (Size, window::Position) {
     use windows_sys::Win32::{
         Foundation::RECT,
         UI::{
@@ -55,7 +56,7 @@ fn initial_window() -> (Size, window::Position) {
     let mut area = RECT::default();
     // SAFETY: SPI_GETWORKAREA writes one RECT to the supplied buffer.
     if unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) } == 0 {
-        return (DEFAULT_SIZE, window::Position::Centered);
+        return (target, window::Position::Centered);
     }
     // SAFETY: GetDpiForSystem has no arguments or preconditions.
     let scale = unsafe { GetDpiForSystem() }.max(96) as f32 / 96.;
@@ -63,7 +64,7 @@ fn initial_window() -> (Size, window::Position) {
         (area.right - area.left) as f32 / scale,
         (area.bottom - area.top) as f32 / scale,
     );
-    let size = fit_window(work);
+    let size = fit_window(work, target);
     let origin = iced::Point::new(
         area.left as f32 / scale + (work.width - size.width) / 2. - 8.,
         area.top as f32 / scale + (work.height - size.height) / 2. - 20.,
@@ -157,7 +158,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
         }
     }
-    let core = Arc::new(AppCore::new(root)?);
+    let core = match AppCore::new(root) {
+        Ok(core) => Arc::new(core),
+        Err(error) if gitboost_core::load_error().is_some() => {
+            eprintln!("{error}");
+            #[cfg(windows)]
+            let (size, position) = initial_window(MAIN_SIZE);
+            #[cfg(not(windows))]
+            let (size, position) = (MAIN_SIZE, window::Position::Centered);
+            iced::application(move || error.clone(), |_: &mut String, _: ()| {}, ui::fatal)
+                .title("GitBoost")
+                .window_size(size)
+                .position(position)
+                .resizable(false)
+                .default_font(FONT)
+                .run()?;
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
     // AppKit's Quit menu and Cmd+Q can terminate the process without returning
     // from the event loop. Remove the loopback rule synchronously on that path.
     #[cfg(target_os = "macos")]
@@ -201,8 +220,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         App::update,
         App::view,
     )
-    .title(|app: &App, _| {
-        String::from(if app.services.system_git {
+    .title(|app: &App, id| {
+        String::from(if app.settings_window == Some(id) {
+            "GitBoost 设置"
+        } else if app.services.system_git {
             "GitBoost"
         } else {
             "GitBoost（独立配置）"
@@ -217,20 +238,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
-    Overview,
     Routes,
-    Download,
+    Nodes,
     Usage,
     Diagnostics,
     Settings,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum MainDialog {
+    Download,
+    Consent,
+    Conflict(String),
+}
+
 enum Dialog {
     Retry(shell::Entries),
-    Consent,
     Discovery,
     Notices,
-    Conflict(String),
     Import {
         editor: text_editor::Content,
         feedback: Option<ImportResult>,
@@ -441,6 +466,12 @@ enum Message {
     Exit,
     Opened,
     Closed(window::Id),
+    Focus(window::Id, bool),
+    Paste(window::Id),
+    Pasted(window::Id, Option<String>),
+    Download,
+    CloseMainDialog,
+    Escape(window::Id),
     #[cfg(target_os = "macos")]
     ReleaseWindowMemory,
     #[cfg(any(windows, target_os = "macos"))]
@@ -479,6 +510,12 @@ struct App {
     #[cfg(any(windows, target_os = "macos"))]
     picking: bool,
     window: Option<window::Id>,
+    settings_window: Option<window::Id>,
+    focused_window: Option<window::Id>,
+    notice_window: Option<window::Id>,
+    job_window: Option<window::Id>,
+    main_dialog: Option<MainDialog>,
+    core_error: Option<String>,
     #[cfg(any(windows, target_os = "macos"))]
     tray: Option<tray::Tray>,
     page: Page,
@@ -514,7 +551,13 @@ impl App {
             #[cfg(any(windows, target_os = "macos"))]
             picking: false,
             window: None,
-            page: Page::Overview,
+            settings_window: None,
+            focused_window: None,
+            notice_window: None,
+            job_window: None,
+            main_dialog: None,
+            core_error: None,
+            page: Page::Settings,
             snapshot: None,
             busy: None,
             progress: None,
@@ -540,7 +583,19 @@ impl App {
     }
 
     fn show(&mut self) -> Task<Message> {
-        if let Some(id) = self.window {
+        self.show_window(false)
+    }
+
+    fn show_window(&mut self, settings: bool) -> Task<Message> {
+        let slot = if settings {
+            &mut self.settings_window
+        } else {
+            &mut self.window
+        };
+        if let Some(id) = *slot {
+            if self.notice.is_some() && self.notice_window.is_none() {
+                self.notice_window = Some(id);
+            }
             let restore = window::minimize(id, false).chain(window::gain_focus(id));
             // winit skips focus while a window is hidden or still animating
             // out of the Dock. Activate the app independently of that state.
@@ -562,13 +617,16 @@ impl App {
             .chain(restore);
             return restore;
         }
+        let target = if settings { DEFAULT_SIZE } else { MAIN_SIZE };
         #[cfg(windows)]
-        let (size, position) = initial_window();
+        let (size, position) = initial_window(target);
         #[cfg(not(windows))]
-        let (size, position) = (DEFAULT_SIZE, window::Position::Centered);
+        let (size, position) = (target, window::Position::Centered);
         let (id, open) = window::open(window::Settings {
             size,
-            min_size: Some(MIN_SIZE.min(size)),
+            resizable: settings,
+            min_size: Some(if settings { MIN_SIZE.min(size) } else { size }),
+            max_size: (!settings).then_some(size),
             position,
             icon: image::load_from_memory(ICON).ok().and_then(|i| {
                 window::icon::from_rgba(i.to_rgba8().into_raw(), i.width(), i.height()).ok()
@@ -581,7 +639,10 @@ impl App {
             },
             ..Default::default()
         });
-        self.window = Some(id);
+        *slot = Some(id);
+        if self.notice.is_some() && self.notice_window.is_none() {
+            self.notice_window = Some(id);
+        }
         let opened = open.map(|_| Message::Opened);
         // On macOS a window recreated from the status item can be visible
         // without activating the application. Request focus once it is visible.
@@ -593,11 +654,24 @@ impl App {
     fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![
             window::close_events().map(Message::Closed),
-            keyboard::listen().filter_map(|key| match key {
-                keyboard::Event::KeyPressed {
+            iced::event::listen_with(|event, status, id| match event {
+                iced::Event::Window(window::Event::Focused) => Some(Message::Focus(id, true)),
+                iced::Event::Window(window::Event::Unfocused) => Some(Message::Focus(id, false)),
+                iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Named(keyboard::key::Named::Escape),
                     ..
-                } => Some(Message::Cancel),
+                }) => Some(Message::Escape(id)),
+                iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Character(c),
+                    modifiers,
+                    repeat: false,
+                    ..
+                }) if status == iced::event::Status::Ignored
+                    && modifiers == keyboard::Modifiers::COMMAND
+                    && c.eq_ignore_ascii_case("v") =>
+                {
+                    Some(Message::Paste(id))
+                }
                 _ => None,
             }),
         ];
@@ -639,7 +713,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|s| !s.settings.has_consent())
         {
-            self.dialog = Some(Dialog::Consent);
+            self.main_dialog = Some(MainDialog::Consent);
             return Task::none();
         }
         if matches!(job, Job::Scope(RouteScope::Allowlist))
@@ -652,14 +726,13 @@ impl App {
             self.dialog = Some(Dialog::Discovery);
             return Task::none();
         }
-        if matches!(
-            job,
-            Job::Consent
-                | Job::ReplaceTrace
-                | Job::Restore
-                | Job::ConfirmAllowlist
-                | Job::Discovery(true)
-        ) {
+        if matches!(job, Job::Consent | Job::ReplaceTrace)
+            || (matches!(job, Job::Restore)
+                && matches!(self.main_dialog, Some(MainDialog::Conflict(_))))
+        {
+            self.main_dialog = None;
+        }
+        if matches!(job, Job::ConfirmAllowlist | Job::Discovery(true)) {
             self.dialog = None;
         }
         if matches!(&job, Job::Download(_, excluded) if excluded.is_empty()) {
@@ -668,7 +741,14 @@ impl App {
         }
         if !matches!(job, Job::Load | Job::ReadLog | Job::CheckPool) {
             self.notice = None;
+            self.notice_window = None;
         }
+        self.job_window = match job {
+            Job::Acceleration(_) | Job::Download(..) | Job::Consent | Job::ReplaceTrace => {
+                self.window
+            }
+            _ => self.focused_window.or(self.window).or(self.settings_window),
+        };
         self.busy = Some(job.clone());
         let services = self.services.clone();
         // Git, disk and blocking HTTP operations must never run on the window thread.
@@ -705,10 +785,27 @@ impl App {
         Task::run(stream, |message| message)
     }
 
+    fn clear_notice(&mut self, window: Option<window::Id>) {
+        if window.is_some() && self.notice_window == window {
+            self.notice = None;
+            self.notice_window = None;
+        }
+    }
+
     fn notify(&mut self, text: impl Into<String>, error: bool) -> Task<Message> {
+        self.notice_window = self
+            .job_window
+            .filter(|id| Some(*id) == self.window || Some(*id) == self.settings_window)
+            .or(self.focused_window)
+            .or(self.window)
+            .or(self.settings_window);
+        let text = text.into();
+        if error && let Some(core_error) = gitboost_core::load_error() {
+            self.core_error = Some(core_error);
+        }
         self.revision += 1;
         let revision = self.revision;
-        self.notice = Some((text.into(), error));
+        self.notice = Some((text, error));
         if error {
             Task::none()
         } else {
@@ -766,7 +863,7 @@ impl App {
                 String::new()
             }
             Ok(ResultData::Conflict(target)) => {
-                self.dialog = Some(Dialog::Conflict(target));
+                self.main_dialog = Some(MainDialog::Conflict(target));
                 return Task::none();
             }
             Ok(ResultData::Report(r)) => {
@@ -781,6 +878,9 @@ impl App {
                     .map(|f| format!("{}\n{}", f.message, f.detail));
                 let msg = format!("已通过 {} 在浏览器中打开地址", d.target.node_name);
                 self.download = Some(d);
+                if self.main_dialog == Some(MainDialog::Download) {
+                    return Task::none();
+                }
                 if let Some(e) = failure {
                     return self.notify(e, true);
                 }
@@ -857,7 +957,11 @@ impl App {
         if self.picking {
             return task;
         }
-        if self.check_pending && self.busy.is_none() && self.dialog.is_none() {
+        if self.check_pending
+            && self.busy.is_none()
+            && self.dialog.is_none()
+            && self.main_dialog.is_none()
+        {
             self.check_pending = false;
             if self
                 .snapshot
@@ -887,7 +991,7 @@ impl App {
                 }
             }
             Message::UsageChanged => {
-                if self.window.is_some() && self.page == Page::Usage {
+                if self.settings_window.is_some() && self.page == Page::Usage {
                     if self.busy.is_some() {
                         self.reload_pending = true;
                     } else {
@@ -916,12 +1020,68 @@ impl App {
                     }
                 }
             }
-            Message::Closed(id) if Some(id) == self.window => {
-                self.window = None;
-                self.dialog = None;
-                #[cfg(any(windows, target_os = "macos"))]
+            Message::Focus(id, on) => {
+                if on {
+                    self.focused_window = Some(id)
+                } else if self.focused_window == Some(id) {
+                    self.focused_window = None
+                }
+            }
+            Message::Escape(id) if self.focused_window == Some(id) => {
+                return self.handle_message(if self.window == Some(id) {
+                    Message::CloseMainDialog
+                } else {
+                    Message::Cancel
+                });
+            }
+            Message::Paste(id) if self.can_paste(id) => {
+                return iced::clipboard::read().map(move |text| Message::Pasted(id, text));
+            }
+            Message::Pasted(id, Some(text))
+                if self.can_paste(id) && downloads::is_quick_download_url(&text) =>
+            {
+                let _ = self.handle_message(Message::Url(text.trim().into()));
+                return self.handle_message(Message::Download);
+            }
+            Message::Paste(_) | Message::Pasted(..) | Message::Escape(_) => {}
+            Message::Download => {
+                if self.main_dialog.is_none() {
+                    self.clear_notice(self.window);
+                    self.main_dialog = Some(MainDialog::Download);
+                    return iced::widget::operation::focus("download-url");
+                }
+            }
+            Message::CloseMainDialog => {
+                if matches!(self.main_dialog, Some(MainDialog::Download))
+                    && !matches!(self.busy, Some(Job::Download(..)))
                 {
-                    self.picking = false;
+                    self.url.clear();
+                    self.download = None;
+                    self.attempted.clear();
+                }
+                self.main_dialog = None;
+                self.clear_notice(self.window);
+            }
+            Message::Closed(id) => {
+                if self.window == Some(id) {
+                    let _ = self.handle_message(Message::CloseMainDialog);
+                    self.window = None;
+                } else if self.settings_window == Some(id) {
+                    self.settings_window = None;
+                    self.dialog = None;
+                    #[cfg(any(windows, target_os = "macos"))]
+                    {
+                        self.picking = false;
+                    }
+                } else {
+                    return Task::none();
+                }
+                if self.focused_window == Some(id) {
+                    self.focused_window = None
+                }
+                self.clear_notice(Some(id));
+                if self.window.is_some() || self.settings_window.is_some() {
+                    return Task::none();
                 }
                 #[cfg(any(windows, target_os = "macos"))]
                 if self.tray.is_some() {
@@ -935,10 +1095,10 @@ impl App {
                 }
                 return self.quit();
             }
-            Message::Closed(_) => {}
+
             #[cfg(target_os = "macos")]
             Message::ReleaseWindowMemory => {
-                if self.window.is_none() {
+                if self.window.is_none() && self.settings_window.is_none() {
                     release_window_memory();
                 }
             }
@@ -947,20 +1107,36 @@ impl App {
                 tray::Event::Show => return Task::batch([self.show(), self.run(Job::Load)]),
                 tray::Event::Quit => return self.quit(),
                 tray::Event::Test => return self.run(Job::TestAll),
+                tray::Event::Settings => return self.handle_message(Message::Go(Page::Settings)),
+                tray::Event::Download => {
+                    let download = self.handle_message(Message::Download);
+                    return self.show().chain(download);
+                }
                 tray::Event::Toggle => {
                     let Some(s) = &self.snapshot else {
                         return self.show();
                     };
+                    if let Some(tray) = &self.tray {
+                        tray.refresh(s)
+                    }
+                    if self.main_dialog.is_some() {
+                        return self.show();
+                    }
                     let enable = !s.settings.acceleration_enabled;
                     return Task::batch([self.show(), self.run(Job::Acceleration(enable))]);
                 }
             },
             Message::Go(page) => {
+                let show = self.show_window(true);
+                if self.dialog.is_some() {
+                    return show;
+                }
                 self.page = page;
                 let scroll = iced::widget::operation::snap_to(
                     "content",
                     iced::widget::scrollable::RelativeOffset::START,
                 );
+                let scroll = show.chain(scroll);
                 return if page == Page::Usage {
                     Task::batch([scroll, self.run(Job::ReadLog)])
                 } else if page == Page::Settings
@@ -972,8 +1148,6 @@ impl App {
                         .is_some_and(|s| s.settings.smart_retry)
                 {
                     Task::batch([scroll, self.run(Job::Detect)])
-                } else if page == Page::Overview {
-                    Task::batch([scroll, self.run(Job::Load)])
                 } else {
                     scroll
                 };
@@ -982,6 +1156,7 @@ impl App {
             Message::Progress(n, total) => self.progress = Some((n, total)),
             Message::Finished(result) => {
                 let finish = self.finish(*result);
+                self.job_window = None;
                 if std::mem::take(&mut self.reload_pending) {
                     return Task::batch([finish, self.run(Job::Load)]);
                 }
@@ -995,6 +1170,7 @@ impl App {
             Message::Search(value) => self.filter = value,
             Message::Url(value) => {
                 if !matches!(self.busy, Some(Job::Download(..))) {
+                    self.clear_notice(self.window);
                     self.url = value;
                     self.attempted.clear();
                     self.download = None
@@ -1047,7 +1223,7 @@ impl App {
             #[cfg(any(windows, target_os = "macos"))]
             Message::Pick(picker) => {
                 use iced::futures::FutureExt;
-                let Some(id) = self.window else {
+                let Some(id) = self.settings_window else {
                     return Task::none();
                 };
                 if self.picking || self.busy.is_some() {
@@ -1083,7 +1259,7 @@ impl App {
             }
             #[cfg(any(windows, target_os = "macos"))]
             Message::Picked(id, picker, selected) => {
-                if self.window != Some(id) {
+                if self.settings_window != Some(id) {
                     return Task::none();
                 }
                 self.picking = false;
@@ -1114,17 +1290,30 @@ impl App {
             }
             Message::Cancel => {
                 self.dialog = None;
-                self.notice = None
+                self.clear_notice(self.settings_window);
             }
             Message::Copy(value) => return iced::clipboard::write(value),
-            Message::Dismiss => self.notice = None,
-            Message::Expire(n) if self.revision == n => self.notice = None,
+            Message::Dismiss => {
+                self.notice = None;
+                self.notice_window = None;
+            }
+            Message::Expire(n) if self.revision == n => {
+                self.notice = None;
+                self.notice_window = None;
+            }
             Message::Expire(_) => {}
         }
         Task::none()
     }
 
-    fn view(&self, _: window::Id) -> Element<'_, Message> {
-        self.content()
+    fn can_paste(&self, id: window::Id) -> bool {
+        self.window == Some(id)
+            && self.focused_window == Some(id)
+            && self.main_dialog.is_none()
+            && !matches!(self.busy, Some(Job::Download(..)))
+    }
+
+    fn view(&self, id: window::Id) -> Element<'_, Message> {
+        self.content(self.settings_window == Some(id))
     }
 }

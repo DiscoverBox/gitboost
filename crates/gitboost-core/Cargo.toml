@@ -13,3 +13,4 @@ ffi = []
 obfstr = "0.4.6"
 libloading = { version = "0.8.9", optional = true }
 url = "2"
+serde = { version = "1", features = ["derive"] }

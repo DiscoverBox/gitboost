@@ -1,5 +1,5 @@
 use crate::{
-    control::{Attempt, Outcome, Plan},
+    control::{Attempt, Plan},
     downloads, git, http,
     importer::{
         default_node_name, normalize_repository_url, normalize_rewrite_base, parse_import_text,
@@ -38,8 +38,10 @@ const SYSTEM_NODE_CATALOG_KEY: [u8; 32] = [
 const MAX_SYSTEM_NODES: usize = 100;
 const CATALOG_MAX_BYTES: usize = 262_144;
 const NODE_TEST_CONCURRENCY: usize = 4;
-const AUTO_POOL_NODE_TARGET: usize = 10;
-const DOWNLOAD_BATCH_SIZE: usize = 4;
+#[cfg(test)]
+const AUTO_POOL_NODE_TARGET: usize = gitboost_core::POOL_SIZE;
+#[cfg(test)]
+const DOWNLOAD_BATCH_SIZE: usize = gitboost_core::BATCH;
 const HEALTH_CHECK_INTERVALS: [u32; 6] = [
     0,
     60,
@@ -146,7 +148,6 @@ impl AppCore {
 
     pub fn open(root: PathBuf) -> Result<Option<Self>, String> {
         // A missing library must not make valid node files look corrupt.
-        #[cfg(feature = "protected-core")]
         gitboost_core::ensure_loaded()?;
         let paths = AppPaths {
             settings: root.join("settings.json"),
@@ -264,6 +265,9 @@ impl AppCore {
             && load_json::<Vec<String>>(&self.paths.system_nodes)
                 .and_then(normalize_system_urls)
                 .is_err();
+        if let Some(error) = gitboost_core::load_error() {
+            return Err(error);
+        }
         if custom_corrupt {
             backup_file(&self.paths.nodes, &self.paths.backups, "corrupt-nodes.json")?;
         }
@@ -308,6 +312,9 @@ impl AppCore {
     fn custom_nodes(&self) -> Result<Vec<NodeDefinition>, String> {
         let nodes = load_json::<Vec<NodeDefinition>>(&self.paths.nodes)?;
         if !nodes.iter().all(Self::valid_custom_node) {
+            if let Some(error) = gitboost_core::load_error() {
+                return Err(error);
+            }
             return Err("自定义线路文件有无效节点，请重启以备份并修复".into());
         }
         Ok(nodes)
@@ -343,12 +350,12 @@ impl AppCore {
 
     pub fn refresh_system_nodes(&self) -> Result<bool, String> {
         let output = fetch_system_catalog()?;
-        self.apply_system_catalog_update(&output, git::test_node)
+        self.apply_system_catalog_update(&output, git::try_test_node)
     }
 
     fn apply_system_catalog_update<F>(&self, output: &[u8], test: F) -> Result<bool, String>
     where
-        F: Fn(&NodeDefinition, &HealthSummary) -> HealthSummary + Sync,
+        F: Fn(&NodeDefinition, &HealthSummary) -> Result<HealthSummary, String> + Sync,
     {
         let update = self.apply_system_catalog(output)?;
         if let Some(applied_at) = update.recovery_applied_at.as_ref() {
@@ -531,7 +538,7 @@ impl AppCore {
         if normalize_repository_url(repository)? != repository {
             return Err("仓库地址未规范化".into());
         }
-        let (mut pairs, settings, listed, discovery) = {
+        let (pairs, settings, listed, discovery) = {
             let _guard = self.lock.lock();
             let settings = self.settings()?;
             if !self.retry_enabled(&settings) {
@@ -552,25 +559,26 @@ impl AppCore {
         let task = Uuid::new_v4().to_string();
         let discovered = settings.route_scope == RouteScope::Allowlist && !listed;
         let now = Utc::now();
-        pairs.retain(|(n, h)| n.enabled && h.in_auto_pool && is_usable_health(h));
-        pairs.sort_by_key(|(node, h)| {
-            let cooling = h.slow_until.is_some_and(|until| until > now);
-            (
-                cooling,
-                cooling || Some(&node.id) != settings.current_node_id.as_ref(),
-                git::health_score(h),
-            )
-        });
-        let mut ids = HashSet::new();
-        let mut bases = HashSet::new();
-        let nodes: Vec<_> = pairs
-            .into_iter()
-            .filter_map(|(mut node, _)| {
-                node.rewrite_base = normalize_rewrite_base(&node.rewrite_base).ok()?;
-                (ids.insert(node.id.clone()) && bases.insert(node.rewrite_base.clone()))
-                    .then_some(node)
+        let rows: Vec<_> = pairs
+            .iter()
+            .map(|(node, h)| {
+                let mut row = git::snapshot_node(node, h);
+                row.base = &node.rewrite_base;
+                row.cooling = h.slow_until.is_some_and(|until| until > now);
+                row.current = Some(&node.id) == settings.current_node_id.as_ref();
+                row
             })
-            .take(crate::control::MAX_MIRRORS)
+            .collect();
+        let ranked = gitboost_core::rank_nodes(gitboost_core::Purpose::Clone, &rows)?;
+        let nodes: Vec<_> = ranked
+            .indices
+            .into_iter()
+            .zip(ranked.bases)
+            .map(|(i, base)| {
+                let mut node = pairs[i].0.clone();
+                node.rewrite_base = base;
+                node
+            })
             .collect();
         if nodes.is_empty() {
             return Ok(Plan::Direct { task });
@@ -579,13 +587,21 @@ impl AppCore {
             let Some(cache) = discovery.filter(|_| settings.discovery_active()) else {
                 return Ok(Plan::Direct { task });
             };
-            let public = cache.readable(repository.to_owned(), false).await;
+            let public = cache.readable(repository.to_owned(), false).await?;
             let _guard = self.lock.lock();
             let current = self.settings()?;
             if !self.retry_enabled(&current) {
                 return Ok(Plan::Passthrough);
             }
-            if !public || !current.discovery_active() || !self.node_still_enabled(&nodes[0])? {
+            if !public
+                || !current.discovery_active()
+                || !self
+                    .router
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|router| std::sync::Arc::ptr_eq(&router.state, &cache))
+                || !self.node_still_enabled(&nodes[0])?
+            {
                 return Ok(Plan::Direct { task });
             }
         }
@@ -619,6 +635,7 @@ impl AppCore {
         discovered: bool,
         result: &Attempt,
         duration_ms: u64,
+        decision: gitboost_core::AttemptDecision,
     ) -> Result<bool, String> {
         let _guard = self.lock.lock();
         let settings = self.settings()?;
@@ -627,21 +644,21 @@ impl AppCore {
             .iter()
             .any(|r| r.repository_url.eq_ignore_ascii_case(repository));
         if let Some(node) = node {
-            if result.outcome == Outcome::Slow {
+            if decision.cooldown && self.node_still_enabled(node)? {
                 let mut health = self.health()?;
                 if let Some(h) = health.get_mut(&node.id) {
                     h.slow_until = Some(Utc::now() + chrono::Duration::minutes(15));
                     atomic_write_json(&self.paths.health, &health)?;
                 }
             }
-            if discovered
-                && result.outcome == Outcome::Denied
+            if decision.invalidate
                 && let Some(router) = self.router.lock().as_ref()
             {
                 router.state.invalidate(repository);
             }
         }
-        let proceed = !result.finished
+        let proceed = decision.next.is_some()
+            && !result.finished
             && self.retry_enabled(&settings)
             && (settings.route_scope == RouteScope::Global
                 || listed
@@ -686,36 +703,24 @@ impl AppCore {
         original_url: &str,
         excluded_node_ids: &[String],
     ) -> Result<(Vec<DownloadTarget>, bool), String> {
+        let _guard = self.lock.lock();
         let settings = self.settings()?;
-        let mut pairs: Vec<_> = self
-            .node_pairs()?
-            .into_iter()
-            .filter(|(node, health)| {
-                !excluded_node_ids.contains(&node.id)
-                    && node.enabled
-                    && health.in_auto_pool
-                    && is_usable_health(health)
+        let pairs = self.node_pairs()?;
+        let rows: Vec<_> = pairs
+            .iter()
+            .map(|(node, h)| {
+                let mut row = git::snapshot_node(node, h);
+                row.current = Some(&node.id) == settings.current_node_id.as_ref();
+                row.excluded = excluded_node_ids.contains(&node.id);
+                row
             })
             .collect();
-        let mut targets = Vec::new();
-        while targets.len() < DOWNLOAD_BATCH_SIZE {
-            let selected = if targets.is_empty() {
-                settings
-                    .current_node_id
-                    .as_deref()
-                    .and_then(|id| pairs.iter().find(|(node, _)| node.id == id))
-                    .map(|(node, _)| node)
-                    .or_else(|| git::choose_node(&pairs))
-            } else {
-                git::choose_node(&pairs)
-            };
-            let Some(node) = selected else {
-                break;
-            };
-            targets.push(downloads::prepare_target(original_url, node)?);
-            let selected_id = node.id.clone();
-            pairs.retain(|(node, _)| node.id != selected_id);
-        }
+        let rank = gitboost_core::rank_nodes(gitboost_core::Purpose::Download, &rows)?;
+        let targets = rank
+            .indices
+            .into_iter()
+            .map(|i| downloads::prepare_target(original_url, &pairs[i].0))
+            .collect::<Result<Vec<_>, _>>()?;
         if targets.is_empty() {
             return Err(if excluded_node_ids.is_empty() {
                 "自动线路池中没有可用的下载节点".to_string()
@@ -723,7 +728,7 @@ impl AppCore {
                 "自动线路池中没有其他可用的下载线路".to_string()
             });
         }
-        Ok((targets, git::choose_node(&pairs).is_some()))
+        Ok((targets, rank.more))
     }
 
     fn node_entries(&self) -> Result<Vec<NodeEntry>, String> {
@@ -777,6 +782,9 @@ impl AppCore {
                     reason,
                 }),
             }
+        }
+        if let Some(error) = gitboost_core::load_error() {
+            return Err(error);
         }
         atomic_write_json(&self.paths.nodes, &nodes)?;
         self.log(
@@ -840,12 +848,12 @@ impl AppCore {
             .try_lock()
             .ok_or_else(|| "线路检测正在进行，请稍后再试".to_string())?;
         *self.full_node_test_result.lock() = None;
-        self.test_node_locked(node_id, git::test_node)
+        self.test_node_locked(node_id, git::try_test_node)
     }
 
     fn test_node_locked<F>(&self, node_id: &str, test: F) -> Result<NodeEntry, String>
     where
-        F: Fn(&NodeDefinition, &HealthSummary) -> HealthSummary,
+        F: Fn(&NodeDefinition, &HealthSummary) -> Result<HealthSummary, String>,
     {
         let (node, tested) = self.test_node_health(node_id, test)?;
         self.persist_test_results(
@@ -863,7 +871,7 @@ impl AppCore {
         test: F,
     ) -> Result<(NodeDefinition, HealthSummary), String>
     where
-        F: Fn(&NodeDefinition, &HealthSummary) -> HealthSummary,
+        F: Fn(&NodeDefinition, &HealthSummary) -> Result<HealthSummary, String>,
     {
         let node = self
             .nodes()?
@@ -871,7 +879,7 @@ impl AppCore {
             .find(|node| node.id == node_id)
             .ok_or_else(|| "节点不存在".to_string())?;
         let previous = self.health()?.remove(node_id).unwrap_or_default();
-        let tested = test(&node, &previous);
+        let tested = test(&node, &previous)?;
         self.log(
             "INFO",
             &format!(
@@ -890,7 +898,7 @@ impl AppCore {
         if !self.rechecking.lock().insert(node_id.into()) {
             return Ok(FailoverOutcome::Skipped);
         }
-        let result = self.recheck_with(node_id, smart, git::test_node);
+        let result = self.recheck_with(node_id, smart, git::try_test_node);
         self.rechecking.lock().remove(node_id);
         result
     }
@@ -900,7 +908,7 @@ impl AppCore {
     where
         F: Fn(&NodeDefinition, &HealthSummary) -> HealthSummary,
     {
-        self.recheck_with(node_id, false, test)
+        self.recheck_with(node_id, false, |n, h| Ok(test(n, h)))
     }
 
     fn recheck_with<F>(
@@ -910,7 +918,7 @@ impl AppCore {
         test: F,
     ) -> Result<FailoverOutcome, String>
     where
-        F: Fn(&NodeDefinition, &HealthSummary) -> HealthSummary,
+        F: Fn(&NodeDefinition, &HealthSummary) -> Result<HealthSummary, String>,
     {
         let _run = if smart {
             self.full_node_test_lock.lock()
@@ -922,6 +930,7 @@ impl AppCore {
 
         let before = self.settings()?;
         if !before.acceleration_enabled
+            || (smart && !self.retry_enabled(&before))
             || (!smart && before.current_node_id.as_deref() != Some(node_id))
             || !self.nodes()?.iter().any(|n| n.id == node_id && n.enabled)
         {
@@ -939,33 +948,39 @@ impl AppCore {
         let after = {
             let _guard = self.lock.lock();
             let current = self.settings()?;
-            if !current.acceleration_enabled || !self.node_still_enabled(&node)? {
-                return Ok(FailoverOutcome::Skipped);
-            }
-            if smart
-                && (current.current_node_id.as_deref() != Some(node_id)
-                    || is_usable_health(&tested))
+            if !current.acceleration_enabled
+                || (smart && !self.retry_enabled(&current))
+                || !self.node_still_enabled(&node)?
             {
-                let mut health = self.health()?;
-                if let Some(previous) = health.get(node_id) {
-                    tested.slow_until = tested.slow_until.max(previous.slow_until);
-                    tested.in_auto_pool = previous.in_auto_pool && is_usable_health(&tested);
-                    health.insert(node.id, tested);
-                    atomic_write_json(&self.paths.health, &health)?;
-                }
-                return Ok(FailoverOutcome::Unconfirmed);
-            }
-            if current.current_node_id.as_deref() != Some(node_id) {
                 return Ok(FailoverOutcome::Skipped);
             }
-            if is_usable_health(&tested) {
-                None
-            } else {
-                self.persist_test_results_locked(
-                    vec![(node.id.clone(), tested)],
-                    AutomaticPoolUpdate::Include(node.id),
-                )?;
-                Some(self.settings()?)
+            use gitboost_core::Recheck;
+            match gitboost_core::recheck_action(
+                smart,
+                current.current_node_id.as_deref() == Some(node_id),
+                is_usable_health(&tested),
+            )? {
+                Recheck::HealthOnly => {
+                    let mut health = self.health()?;
+                    if let Some(previous) = health.get(node_id)
+                        && previous.checked_at <= tested.checked_at
+                    {
+                        tested.slow_until = tested.slow_until.max(previous.slow_until);
+                        tested.in_auto_pool = previous.in_auto_pool && is_usable_health(&tested);
+                        health.insert(node.id, tested);
+                        atomic_write_json(&self.paths.health, &health)?;
+                    }
+                    return Ok(FailoverOutcome::Unconfirmed);
+                }
+                Recheck::Skip => return Ok(FailoverOutcome::Skipped),
+                Recheck::Keep => None,
+                Recheck::Reselect => {
+                    self.persist_test_results_locked(
+                        vec![(node.id.clone(), tested)],
+                        AutomaticPoolUpdate::Include(node.id),
+                    )?;
+                    Some(self.settings()?)
+                }
             }
         };
         let outcome = match after
@@ -1065,7 +1080,7 @@ impl AppCore {
     {
         let nodes = self.nodes()?;
         let old_health = self.health()?;
-        let result = test_node_pool(&nodes, &old_health, git::test_node, on_progress)?;
+        let result = test_node_pool(&nodes, &old_health, git::try_test_node, on_progress)?;
         self.persist_test_results(result.tested, AutomaticPoolUpdate::Rebuild)
     }
 
@@ -1075,7 +1090,7 @@ impl AppCore {
     {
         let nodes = self.nodes()?;
         let old_health = self.health()?;
-        let result = test_node_pool(&nodes, &old_health, git::test_node, on_progress)?;
+        let result = test_node_pool(&nodes, &old_health, git::try_test_node, on_progress)?;
         self.persist_test_results(result.tested, AutomaticPoolUpdate::Replace(result.pool_ids))
     }
 
@@ -1125,7 +1140,7 @@ impl AppCore {
             AutomaticPoolUpdate::Replace(pool_ids) => (pool_ids, None),
         };
         let pool_ids =
-            select_auto_pool(&nodes, &next_health, &candidate_ids, required_id.as_deref());
+            select_auto_pool(&nodes, &next_health, &candidate_ids, required_id.as_deref())?;
         for (node_id, summary) in &mut next_health {
             summary.in_auto_pool = pool_ids.contains(node_id);
         }
@@ -1151,18 +1166,8 @@ impl AppCore {
         if !initial_discovery_pending {
             return Ok(false);
         }
-        let health = self.health()?;
-        Ok(self
-            .nodes()?
-            .into_iter()
-            .filter(|node| {
-                node.enabled
-                    && health
-                        .get(&node.id)
-                        .is_some_and(|summary| summary.in_auto_pool && is_usable_health(summary))
-            })
-            .count()
-            < AUTO_POOL_NODE_TARGET)
+        let plan = probe_plan(&self.nodes()?, &self.health()?)?;
+        Ok(plan.usable < plan.target)
     }
 
     fn resume_acceleration_after_catalog_refresh(
@@ -1177,7 +1182,7 @@ impl AppCore {
             return Ok(());
         }
         let pairs = self.node_pairs()?;
-        let Some(node) = git::choose_node(&pairs) else {
+        let Some(node) = git::try_choose_node(&pairs)? else {
             return Ok(());
         };
         settings.current_node_id = Some(node.id.clone());
@@ -1189,7 +1194,7 @@ impl AppCore {
         let mut settings = self.settings()?;
         if settings.acceleration_enabled {
             let pairs = self.node_pairs()?;
-            settings.current_node_id = git::choose_node(&pairs).map(|node| node.id.clone());
+            settings.current_node_id = git::try_choose_node(&pairs)?.map(|node| node.id.clone());
             if settings.current_node_id.is_none() {
                 settings.acceleration_enabled = false;
             }
@@ -1293,7 +1298,7 @@ impl AppCore {
         replace_trace2_target: bool,
         progress: impl Fn(usize, usize) + Sync,
     ) -> Result<AppSnapshot, String> {
-        if git::choose_node(&self.node_pairs()?).is_none() {
+        if git::try_choose_node(&self.node_pairs()?)?.is_none() {
             let settings = self.settings()?;
             self.check_enable(&settings, replace_trace2_target)?;
             if settings.discovery_requested() {
@@ -1346,7 +1351,7 @@ impl AppCore {
         settings: &mut Settings,
         pairs: &[(NodeDefinition, HealthSummary)],
     ) -> Result<(), String> {
-        settings.current_node_id = git::choose_node(pairs).map(|node| node.id.clone());
+        settings.current_node_id = git::try_choose_node(pairs)?.map(|node| node.id.clone());
         if settings.current_node_id.is_none() {
             return Err("没有通过真实 Git 检测的可用节点".into());
         }
@@ -1422,7 +1427,7 @@ impl AppCore {
 
     fn validate_route_with<F>(&self, repository_url: &str, mut probe: F) -> Result<String, String>
     where
-        F: FnMut(&NodeDefinition, &str) -> Result<git::RepositoryProbeStatus, String>,
+        F: FnMut(&NodeDefinition, &str) -> Result<git::RepositoryProbeStatus, git::GitFailure>,
     {
         let normalized = normalize_repository_url(repository_url)?;
         {
@@ -1439,24 +1444,20 @@ impl AppCore {
             }
         }
 
-        let mut candidates = self
-            .node_pairs()?
-            .into_iter()
-            .filter(|(node, health)| {
-                node.enabled && health.in_auto_pool && is_usable_health(health)
-            })
-            .collect::<Vec<_>>();
-        candidates.sort_by_key(|(_, health)| git::health_score(health));
+        let pairs = self.node_pairs()?;
+        let candidates = git::default_order(&pairs)?;
         if candidates.is_empty() {
             return Err("没有通过真实 Git 检测的可用节点，请先在线路检测中完成测速".into());
         }
 
-        for (node, _) in &candidates {
+        for i in candidates {
+            let node = &pairs[i].0;
             match probe(node, &normalized) {
                 Ok(git::RepositoryProbeStatus::Readable) => return Ok(normalized),
                 Ok(git::RepositoryProbeStatus::Empty) => {
                     return Err("仓库尚无提交，请完成首次提交后再加入加速清单".into());
                 }
+                Err(git::GitFailure::Core(e)) => return Err(e),
                 Err(_) => {}
             }
         }
@@ -1698,9 +1699,9 @@ impl AppCore {
             return Ok(());
         }
         let pairs = self.node_pairs()?;
-        if settings.acceleration_enabled && self.select_current(&mut settings, &pairs).is_err() {
-            settings.acceleration_enabled = false;
-            settings.current_node_id = None;
+        if settings.acceleration_enabled {
+            settings.current_node_id = git::try_choose_node(&pairs)?.map(|node| node.id.clone());
+            settings.acceleration_enabled = settings.current_node_id.is_some();
         }
         self.write_configuration(&mut settings, &pairs, &routes)?;
         Ok(())
@@ -1789,13 +1790,15 @@ impl AppCore {
                 self.router
                     .lock()
                     .as_ref()
-                    .and_then(|router| router.failed_read(&trace))
+                    .map(|router| router.failed_read(&trace))
+                    .transpose()?
+                    .flatten()
             } else {
                 None
             });
         }
         let nodes = self.nodes()?;
-        let matched_node = match_rewrite_node(&trace.effective_url, &nodes);
+        let matched_node = match_rewrite_node(&trace.effective_url, &nodes)?;
         let failed_node_id = matched_node
             .filter(|node| {
                 failed_read && settings.current_node_id.as_deref() == Some(node.id.as_str())
@@ -1812,12 +1815,13 @@ impl AppCore {
         } else {
             (UsageRoute::Other, None)
         };
-        let repository = trace
-            .original_url
-            .as_deref()
-            .and_then(|url| sanitize_repository(url, &nodes))
-            .or_else(|| sanitize_repository(&trace.effective_url, &nodes))
-            .unwrap_or_else(|| "当前仓库".into());
+        let repository = if let Some(url) = trace.original_url.as_deref() {
+            sanitize_repository(url, match_rewrite_node(url, &nodes)?)
+        } else {
+            None
+        }
+        .or_else(|| sanitize_repository(&trace.effective_url, matched_node))
+        .unwrap_or_else(|| "当前仓库".into());
         let connection_host = url::Url::parse(&trace.effective_url)
             .ok()
             .and_then(|url| url.host_str().map(str::to_owned))
@@ -2064,8 +2068,8 @@ fn validate_configuration(
     Ok(())
 }
 
-fn sanitize_repository(raw: &str, nodes: &[NodeDefinition]) -> Option<String> {
-    let logical = match_rewrite_node(raw, nodes)
+fn sanitize_repository(raw: &str, matched: Option<&NodeDefinition>) -> Option<String> {
+    let logical = matched
         .and_then(|node| raw.strip_prefix(&node.rewrite_base))
         .map(|suffix| format!("https://github.com/{suffix}"))
         .unwrap_or_else(|| raw.to_owned());
@@ -2080,11 +2084,12 @@ fn sanitize_repository(raw: &str, nodes: &[NodeDefinition]) -> Option<String> {
     Some(url.to_string())
 }
 
-fn match_rewrite_node<'a>(raw: &str, nodes: &'a [NodeDefinition]) -> Option<&'a NodeDefinition> {
-    nodes
-        .iter()
-        .filter(|node| raw.starts_with(&node.rewrite_base))
-        .max_by_key(|node| node.rewrite_base.len())
+fn match_rewrite_node<'a>(
+    raw: &str,
+    nodes: &'a [NodeDefinition],
+) -> Result<Option<&'a NodeDefinition>, String> {
+    let bases: Vec<_> = nodes.iter().map(|n| n.rewrite_base.as_str()).collect();
+    Ok(gitboost_core::match_rewrite(raw, &bases)?.map(|i| &nodes[i]))
 }
 
 fn redact_import(input: &str) -> String {
@@ -2108,29 +2113,36 @@ fn select_auto_pool(
     health: &HashMap<String, HealthSummary>,
     candidate_ids: &HashSet<String>,
     required_id: Option<&str>,
-) -> HashSet<String> {
-    let mut candidates: Vec<_> = nodes
+) -> Result<HashSet<String>, String> {
+    let rows: Vec<_> = nodes
         .iter()
-        .filter_map(|node| {
-            let summary = health.get(&node.id)?;
-            (node.enabled && candidate_ids.contains(&node.id) && is_usable_health(summary))
-                .then_some((node, summary))
+        .map(|node| {
+            let mut row = git::snapshot_node(
+                node,
+                health.get(&node.id).unwrap_or(&HealthSummary::default()),
+            );
+            row.candidate = candidate_ids.contains(&node.id);
+            row.required = required_id == Some(node.id.as_str());
+            row
         })
         .collect();
-    candidates.sort_by_key(|(_, summary)| git::health_score(summary));
-    let mut selected = HashSet::new();
-    if let Some(required_id) = required_id {
-        if candidates.iter().any(|(node, _)| node.id == required_id) {
-            selected.insert(required_id.to_string());
-        }
-    }
-    for (node, _) in candidates {
-        if selected.len() == AUTO_POOL_NODE_TARGET {
-            break;
-        }
-        selected.insert(node.id.clone());
-    }
-    selected
+    let rank = gitboost_core::rank_nodes(gitboost_core::Purpose::Pool, &rows)?;
+    Ok(rank
+        .indices
+        .into_iter()
+        .map(|i| nodes[i].id.clone())
+        .collect())
+}
+
+fn probe_plan(
+    nodes: &[NodeDefinition],
+    health: &HashMap<String, HealthSummary>,
+) -> Result<gitboost_core::Probes, String> {
+    let rows: Vec<_> = nodes
+        .iter()
+        .map(|n| git::snapshot_node(n, health.get(&n.id).unwrap_or(&HealthSummary::default())))
+        .collect();
+    gitboost_core::plan_probes(&rows)
 }
 
 fn test_node_pool<F>(
@@ -2140,54 +2152,28 @@ fn test_node_pool<F>(
     on_progress: impl Fn(usize, usize) + Sync,
 ) -> Result<NodePoolTestResult, String>
 where
-    F: Fn(&NodeDefinition, &HealthSummary) -> HealthSummary + Sync,
+    F: Fn(&NodeDefinition, &HealthSummary) -> Result<HealthSummary, String> + Sync,
 {
+    let plan = probe_plan(nodes, old_health)?;
     let usable_count = Mutex::new(0usize);
-    on_progress(0, AUTO_POOL_NODE_TARGET);
+    on_progress(0, plan.target);
     let test_and_report = |node: &NodeDefinition, previous: &HealthSummary| {
-        let summary = test(node, previous);
+        let summary = test(node, previous)?;
         if is_usable_health(&summary) {
             let mut usable = usable_count.lock();
             *usable += 1;
-            on_progress(*usable, AUTO_POOL_NODE_TARGET);
+            on_progress(*usable, plan.target);
         }
-        summary
+        Ok(summary)
     };
-    let maintained: Vec<NodeDefinition> = nodes
-        .iter()
-        .filter(|node| {
-            node.enabled
-                && old_health
-                    .get(&node.id)
-                    .is_some_and(|summary| summary.in_auto_pool)
-        })
-        .take(AUTO_POOL_NODE_TARGET)
-        .cloned()
-        .collect();
-    let selected: HashSet<String> = maintained.iter().map(|node| node.id.clone()).collect();
-    let mut tested = test_nodes_bounded(&maintained, old_health, &test_and_report, |_, _| {})?;
-
+    let order: Vec<_> = plan.order.into_iter().map(|i| nodes[i].clone()).collect();
+    let (maintained, discovery) = order.split_at(plan.maintained);
+    let mut tested = test_nodes_bounded(maintained, old_health, &test_and_report, |_, _| {})?;
     let mut usable = *usable_count.lock();
-    if usable >= AUTO_POOL_NODE_TARGET {
-        let pool_ids = tested
-            .iter()
-            .filter(|(_, summary)| is_usable_health(summary))
-            .map(|(node_id, _)| node_id.clone())
-            .collect();
-        return Ok(NodePoolTestResult { tested, pool_ids });
-    }
-
-    let discovery: Vec<NodeDefinition> = nodes
-        .iter()
-        .filter(|node| node.enabled && !selected.contains(&node.id))
-        .cloned()
-        .collect();
     let mut cursor = 0;
-    while usable < AUTO_POOL_NODE_TARGET && cursor < discovery.len() {
-        let remaining = AUTO_POOL_NODE_TARGET - usable;
-        let batch_len = NODE_TEST_CONCURRENCY
-            .min(remaining)
-            .min(discovery.len() - cursor);
+    while usable < plan.target && cursor < discovery.len() {
+        let remaining = plan.target - usable;
+        let batch_len = plan.batch.min(remaining).min(discovery.len() - cursor);
         let batch = &discovery[cursor..cursor + batch_len];
         let batch_results = test_nodes_bounded(batch, old_health, &test_and_report, |_, _| {})?;
         usable = *usable_count.lock();
@@ -2209,7 +2195,7 @@ fn test_nodes_bounded<F>(
     on_progress: impl Fn(usize, usize) + Sync,
 ) -> Result<Vec<(String, HealthSummary)>, String>
 where
-    F: Fn(&NodeDefinition, &HealthSummary) -> HealthSummary + Sync,
+    F: Fn(&NodeDefinition, &HealthSummary) -> Result<HealthSummary, String> + Sync,
 {
     let next = AtomicUsize::new(0);
     let completed = Mutex::new(0usize);
@@ -2223,24 +2209,26 @@ where
                 let tested = &tested;
                 let test = &test;
                 let on_progress = &on_progress;
-                scope.spawn(move || loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(node) = nodes.get(index) else {
-                        break;
-                    };
-                    let previous = old_health.get(&node.id).cloned().unwrap_or_default();
-                    let summary = test(node, &previous);
-                    tested.lock().push((index, node.id.clone(), summary));
-                    let mut completed = completed.lock();
-                    *completed += 1;
-                    on_progress(*completed, nodes.len());
+                scope.spawn(move || {
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(node) = nodes.get(index) else {
+                            return Ok::<(), String>(());
+                        };
+                        let previous = old_health.get(&node.id).cloned().unwrap_or_default();
+                        let summary = test(node, &previous)?;
+                        tested.lock().push((index, node.id.clone(), summary));
+                        let mut completed = completed.lock();
+                        *completed += 1;
+                        on_progress(*completed, nodes.len());
+                    }
                 })
             })
             .collect();
         for handle in handles {
             handle
                 .join()
-                .map_err(|_| "节点检测线程异常结束".to_string())?;
+                .map_err(|_| "节点检测线程异常结束".to_string())??;
         }
         Ok::<(), String>(())
     })?;
@@ -2336,6 +2324,7 @@ fn fetch_system_catalog_url(url: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::control::Outcome;
 
     pub(crate) fn rerun_with_isolated_git(test_name: &str, marker: &str) -> bool {
         if std::env::var_os(marker).is_some() {
@@ -2423,6 +2412,147 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn failed_probe_decision_never_commits_partial_health() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppCore::new(dir.path().into()).unwrap();
+        let nodes = ["a", "b"]
+            .map(|id| custom_node(id, id, &format!("https://{id}.example/https://github.com/")));
+        configure_automatic_nodes(&app, &nodes, "a");
+        let before = fs::read(&app.paths.health).unwrap();
+        let result = test_node_pool(
+            &nodes,
+            &app.health().unwrap(),
+            |n, h| {
+                if n.id == "a" {
+                    Ok(h.clone())
+                } else {
+                    Err("core failed".into())
+                }
+            },
+            |_, _| {},
+        )
+        .and_then(|batch| app.persist_test_results(batch.tested, AutomaticPoolUpdate::Rebuild));
+        assert_eq!(result.unwrap_err(), "core failed");
+        assert_eq!(fs::read(&app.paths.health).unwrap(), before);
+        assert_eq!(
+            app.settings().unwrap().current_node_id.as_deref(),
+            Some("a")
+        );
+    }
+
+    #[test]
+    fn stable_pool_limits_and_disabled_required_node() {
+        let mut nodes: Vec<_> = (0..11)
+            .map(|i| {
+                custom_node(
+                    &format!("{i}"),
+                    "n",
+                    "https://n.example/https://github.com/",
+                )
+            })
+            .collect();
+        let health: HashMap<_, _> = nodes
+            .iter()
+            .map(|n| {
+                (
+                    n.id.clone(),
+                    HealthSummary {
+                        status: NodeStatus::Slow,
+                        in_auto_pool: true,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        let ids = health.keys().cloned().collect();
+        for count in [0, 9, 10, 11] {
+            let pool = select_auto_pool(&nodes[..count], &health, &ids, None).unwrap();
+            assert_eq!(pool.len(), count.min(10));
+            assert!(!pool.contains("10"));
+        }
+        let pool = select_auto_pool(&nodes, &health, &ids, Some("10")).unwrap();
+        assert!(pool.contains("10") && !pool.contains("9"));
+        nodes[10].enabled = false;
+        let pool = select_auto_pool(&nodes, &health, &ids, Some("10")).unwrap();
+        assert!(pool.contains("9") && !pool.contains("10"));
+    }
+
+    #[tokio::test]
+    async fn same_snapshot_has_distinct_default_clone_download_and_recheck_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = AppCore::new(dir.path().into()).unwrap();
+        let nodes = ["a", "b", "c"]
+            .map(|id| custom_node(id, id, &format!("https://{id}.example/https://github.com/")));
+        configure_automatic_nodes(&core, &nodes, "a");
+        let mut settings = core.settings().unwrap();
+        settings.smart_retry = true;
+        settings.route_scope = RouteScope::Allowlist;
+        atomic_write_json(&core.paths.settings, &settings).unwrap();
+        let repo = "https://github.com/org/lib.git";
+        atomic_write_json(
+            &core.paths.routes,
+            &[RouteEntry {
+                id: "r".into(),
+                repository_url: repo.into(),
+                created_at: Utc::now(),
+            }],
+        )
+        .unwrap();
+        let mut health = core.health().unwrap();
+        for (id, ms) in [("a", 100), ("b", 50), ("c", 80)] {
+            health.get_mut(id).unwrap().median_latency_ms = Some(ms);
+        }
+        atomic_write_json(&core.paths.health, &health).unwrap();
+        assert_eq!(
+            git::choose_node(&core.node_pairs().unwrap()).unwrap().id,
+            "b"
+        );
+        let mut visited = vec![];
+        assert!(
+            core.validate_route_with("org/other", |n, _| {
+                visited.push(n.id.clone());
+                Err(git::GitFailure::Other("unreachable".into()))
+            })
+            .is_err()
+        );
+        assert_eq!(visited, ["b", "c", "a"]);
+        assert_eq!(
+            core.recheck_failed_node_with("a", |_, h| h.clone())
+                .unwrap(),
+            FailoverOutcome::Unconfirmed
+        );
+        assert_eq!(
+            core.settings().unwrap().current_node_id.as_deref(),
+            Some("a")
+        );
+        for (cooling, expected) in [(false, ["a", "b", "c"]), (true, ["b", "c", "a"])] {
+            health.get_mut("a").unwrap().slow_until =
+                cooling.then(|| Utc::now() + chrono::Duration::minutes(1));
+            atomic_write_json(&core.paths.health, &health).unwrap();
+            let Plan::Accelerated { nodes, .. } = core.plan_clone(repo).await.unwrap() else {
+                panic!()
+            };
+            assert_eq!(
+                nodes.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(),
+                expected
+            );
+            for skip in 0..=1 {
+                let (targets, more) = core
+                    .prepare_download_batch(repo, &["a".to_string()][..skip])
+                    .unwrap();
+                assert!(!more);
+                assert_eq!(
+                    targets
+                        .iter()
+                        .map(|t| t.node_id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["a", "b", "c"][skip..]
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn smart_plans_are_exact_authorized_sorted_and_short_lived() {
         let dir = tempfile::tempdir().unwrap();
@@ -2482,9 +2612,18 @@ pub(crate) mod tests {
             duration_ms: 30001,
             finished: false,
         };
-        assert!(core
-            .record_attempt(repo, Some(&nodes[3]), Some(&nodes[0]), false, &attempt, 30001)
-            .unwrap());
+        assert!(
+            core.record_attempt(
+                repo,
+                Some(&nodes[3]),
+                Some(&nodes[0]),
+                false,
+                &attempt,
+                30001,
+                gitboost_core::next_attempt(attempt.outcome, 0, 3, false, true).unwrap()
+            )
+            .unwrap()
+        );
         assert!(core.usage_log().unwrap().events.is_empty());
         assert_eq!(ids(first), ["four", "one", "two"]);
         assert_eq!(
@@ -2493,9 +2632,11 @@ pub(crate) mod tests {
         );
         let until = core.health().unwrap()["four"].slow_until.unwrap();
         assert!((until - Utc::now()).num_seconds() >= 898);
-        core.recheck_with("four", true, |_, h| HealthSummary {
-            slow_until: None,
-            ..h.clone()
+        core.recheck_with("four", true, |_, h| {
+            Ok(HealthSummary {
+                slow_until: None,
+                ..h.clone()
+            })
         })
         .unwrap();
         assert_eq!(core.health().unwrap()["four"].slow_until, Some(until));
@@ -2508,9 +2649,11 @@ pub(crate) mod tests {
             ids(core.plan_clone(repo).await.unwrap()),
             ["one", "two", "three"]
         );
-        core.recheck_with("two", true, |_, h| HealthSummary {
-            status: NodeStatus::Unavailable,
-            ..h.clone()
+        core.recheck_with("two", true, |_, h| {
+            Ok(HealthSummary {
+                status: NodeStatus::Unavailable,
+                ..h.clone()
+            })
         })
         .unwrap();
         assert_eq!(
@@ -2527,15 +2670,38 @@ pub(crate) mod tests {
             core.plan_clone(TEST_REPOSITORY).await.unwrap(),
             Plan::Accelerated { .. }
         ));
-        settings.consent_acknowledged_at = None;
-        atomic_write_json(&core.paths.settings, &settings).unwrap();
+        // Revocation while the recheck runs prevents a health write or a switch.
+        let before = fs::read(&core.paths.health).unwrap();
+        let outcome = core
+            .recheck_with("four", true, |_, h| {
+                let mut revoked = settings.clone();
+                revoked.consent_acknowledged_at = None;
+                atomic_write_json(&core.paths.settings, &revoked)?;
+                Ok(HealthSummary {
+                    status: NodeStatus::Unavailable,
+                    ..h.clone()
+                })
+            })
+            .unwrap();
+        assert_eq!(outcome, FailoverOutcome::Skipped);
+        assert_eq!(fs::read(&core.paths.health).unwrap(), before);
         assert!(matches!(
             core.plan_clone(repo).await.unwrap(),
             Plan::Passthrough
         ));
-        assert!(!core
-            .record_attempt(repo, Some(&nodes[3]), Some(&nodes[0]), false, &attempt, 30001)
-            .unwrap());
+        assert!(
+            !core
+                .record_attempt(
+                    repo,
+                    Some(&nodes[3]),
+                    Some(&nodes[0]),
+                    false,
+                    &attempt,
+                    30001,
+                    gitboost_core::next_attempt(attempt.outcome, 0, 3, false, true).unwrap()
+                )
+                .unwrap()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3187,13 +3353,13 @@ pub(crate) mod tests {
 
         let changed = core
             .apply_system_catalog_update(&encrypted_catalog(&["https://proxy.example"]), |_, _| {
-                HealthSummary {
+                Ok(HealthSummary {
                     status: NodeStatus::Available,
                     success_count: 1,
                     attempt_count: 1,
                     checked_at: Some(Utc::now()),
                     ..HealthSummary::default()
-                }
+                })
             })
             .unwrap();
 
@@ -3290,7 +3456,7 @@ pub(crate) mod tests {
         let changed = core
             .apply_system_catalog_update(
                 &encrypted_catalog(&["https://proxy.example"]),
-                |_, previous| previous.clone(),
+                |_, previous| Ok(previous.clone()),
             )
             .unwrap();
 
@@ -3298,7 +3464,7 @@ pub(crate) mod tests {
         assert!(!core.health().unwrap().contains_key(FASTGIT_REWRITE_BASE));
         core.apply_system_catalog_update(
             &encrypted_catalog(&["https://fastgit.cc"]),
-            |_, previous| previous.clone(),
+            |_, previous| Ok(previous.clone()),
         )
         .unwrap();
         assert!(!core.health().unwrap().contains_key(FASTGIT_REWRITE_BASE));
@@ -3386,7 +3552,7 @@ pub(crate) mod tests {
                 maximum.fetch_max(running, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(30));
                 active.fetch_sub(1, Ordering::SeqCst);
-                HealthSummary::default()
+                Ok(HealthSummary::default())
             },
             |completed, total| {
                 if completed == 1 {
@@ -3430,8 +3596,13 @@ pub(crate) mod tests {
             })
             .collect();
 
-        let result =
-            test_node_pool(&nodes, &health, |_, previous| previous.clone(), |_, _| {}).unwrap();
+        let result = test_node_pool(
+            &nodes,
+            &health,
+            |_, previous| Ok(previous.clone()),
+            |_, _| {},
+        )
+        .unwrap();
 
         assert_eq!(result.tested.len(), AUTO_POOL_NODE_TARGET);
         assert_eq!(result.pool_ids.len(), AUTO_POOL_NODE_TARGET);
@@ -3476,9 +3647,11 @@ pub(crate) mod tests {
         let result = test_node_pool(
             &nodes,
             &health,
-            |_, _| HealthSummary {
-                status: NodeStatus::Available,
-                ..HealthSummary::default()
+            |_, _| {
+                Ok(HealthSummary {
+                    status: NodeStatus::Available,
+                    ..HealthSummary::default()
+                })
             },
             |_, _| {},
         )
@@ -3525,9 +3698,11 @@ pub(crate) mod tests {
         let result = test_node_pool(
             &nodes,
             &health,
-            |_, _| HealthSummary {
-                status: NodeStatus::Available,
-                ..HealthSummary::default()
+            |_, _| {
+                Ok(HealthSummary {
+                    status: NodeStatus::Available,
+                    ..HealthSummary::default()
+                })
             },
             |_, _| {},
         )
@@ -3553,21 +3728,23 @@ pub(crate) mod tests {
         let result = test_node_pool(
             &nodes,
             &HashMap::new(),
-            |node, _| HealthSummary {
-                status: if node
-                    .id
-                    .strip_prefix("node-")
-                    .unwrap()
-                    .parse::<usize>()
-                    .unwrap()
-                    % 2
-                    == 0
-                {
-                    NodeStatus::Available
-                } else {
-                    NodeStatus::Unavailable
-                },
-                ..HealthSummary::default()
+            |node, _| {
+                Ok(HealthSummary {
+                    status: if node
+                        .id
+                        .strip_prefix("node-")
+                        .unwrap()
+                        .parse::<usize>()
+                        .unwrap()
+                        % 2
+                        == 0
+                    {
+                        NodeStatus::Available
+                    } else {
+                        NodeStatus::Unavailable
+                    },
+                    ..HealthSummary::default()
+                })
             },
             |completed, total| progress.lock().push((completed, total)),
         )
@@ -3767,7 +3944,7 @@ pub(crate) mod tests {
             .validate_route_with("openai/codex", |node, repository_url| {
                 attempted.push((node.id.clone(), repository_url.to_owned()));
                 if node.id == faster.id {
-                    Err("first node failed".into())
+                    Err(git::GitFailure::Other("first node failed".into()))
                 } else {
                     Ok(git::RepositoryProbeStatus::Readable)
                 }
@@ -3822,11 +3999,84 @@ pub(crate) mod tests {
         .unwrap();
 
         let error = core
-            .validate_route_with("openai/codex", |_, _| Err("unreachable".into()))
+            .validate_route_with("openai/codex", |_, _| {
+                Err(git::GitFailure::Other("unreachable".into()))
+            })
             .unwrap_err();
 
         assert!(error.contains("无法匿名读取"));
         assert!(core.routes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn validated_route_only_short_circuits_typed_core_failures() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = AppCore::new(directory.path().to_path_buf()).unwrap();
+        let first = custom_node(
+            "first",
+            "First",
+            "https://first.example/https://github.com/",
+        );
+        let second = custom_node(
+            "second",
+            "Second",
+            "https://second.example/https://github.com/",
+        );
+        atomic_write_json(&core.paths.nodes, &vec![first.clone(), second.clone()]).unwrap();
+        atomic_write_json(
+            &core.paths.health,
+            &HashMap::from([
+                (
+                    first.id.clone(),
+                    HealthSummary {
+                        status: NodeStatus::Available,
+                        in_auto_pool: true,
+                        success_count: 2,
+                        attempt_count: 2,
+                        median_latency_ms: Some(10),
+                        ..HealthSummary::default()
+                    },
+                ),
+                (
+                    second.id.clone(),
+                    HealthSummary {
+                        status: NodeStatus::Available,
+                        in_auto_pool: true,
+                        success_count: 2,
+                        attempt_count: 2,
+                        median_latency_ms: Some(20),
+                        ..HealthSummary::default()
+                    },
+                ),
+            ]),
+        )
+        .unwrap();
+
+        let mut visited = vec![];
+        let ok = core
+            .validate_route_with("openai/codex", |node, _| {
+                visited.push(node.id.clone());
+                if node.id == first.id {
+                    Err(git::GitFailure::Other(
+                        "测试仓库无法访问：remote said GitBoost 核心库 failed".into(),
+                    ))
+                } else {
+                    Ok(git::RepositoryProbeStatus::Readable)
+                }
+            })
+            .unwrap();
+        assert_eq!(ok, "https://github.com/openai/codex.git");
+        assert_eq!(visited, ["first", "second"]);
+
+        visited.clear();
+        let err = core
+            .validate_route_with("openai/codex", |node, _| {
+                visited.push(node.id.clone());
+                Err(git::GitFailure::Core("GitBoost 核心库接口返回异常".into()))
+            })
+            .unwrap_err();
+        assert_eq!(err, "GitBoost 核心库接口返回异常");
+        assert_eq!(visited, ["first"]);
     }
 
     #[test]

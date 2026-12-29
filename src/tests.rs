@@ -19,9 +19,18 @@ fn setup() -> (tempfile::TempDir, App) {
 
 #[test]
 fn desktop_window_leaves_room_for_the_title_bar_and_taskbar() {
-    assert_eq!(fit_window(Size::new(1920., 1040.)), DEFAULT_SIZE);
-    assert_eq!(fit_window(Size::new(1024., 728.)), Size::new(992., 664.));
-    assert_eq!(fit_window(Size::new(900., 650.)), Size::new(868., 586.));
+    assert_eq!(fit_window(Size::new(1920., 1040.), DEFAULT_SIZE), DEFAULT_SIZE);
+    assert_eq!(fit_window(Size::new(1024., 728.), DEFAULT_SIZE), DEFAULT_SIZE);
+    assert_eq!(
+        fit_window(Size::new(900., 650.), DEFAULT_SIZE),
+        Size::new(868., 586.)
+    );
+    assert_eq!(fit_window(Size::new(1024., 728.), MAIN_SIZE), MAIN_SIZE);
+    // 1366x768 at 150% DPI has ~911x472 logical work area after taskbar.
+    assert_eq!(
+        fit_window(Size::new(911., 472.), MAIN_SIZE),
+        Size::new(380., 408.)
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -118,7 +127,7 @@ async fn multiline_import_keeps_feedback_and_round_trips_a_json_file() {
 fn native_picker_cancel_and_stale_results_do_not_mutate_state() {
     let (_dir, mut app) = setup();
     let id = window::Id::unique();
-    app.window = Some(id);
+    app.settings_window = Some(id);
     app.path = "original".into();
     for picker in [Picker::Repository, Picker::Import, Picker::Export] {
         let _ = app.update(Message::Pick(picker));
@@ -145,12 +154,12 @@ fn background_check_waits_for_dialog_and_rechecks_settings_when_idle() {
     let (_dir, mut app) = setup();
     for minutes in [0, 60] {
         let _ = app.update(Message::Run(Job::Acceleration(true)));
-        assert!(matches!(app.dialog, Some(Dialog::Consent)));
+        assert!(matches!(app.main_dialog, Some(MainDialog::Consent)));
         let _ = app.update(Message::Run(Job::CheckPool));
         let _ = app.update(Message::Run(Job::CheckPool));
         assert!(app.check_pending && app.busy.is_none());
         app.snapshot.as_mut().unwrap().settings.health_check_minutes = minutes;
-        let _ = app.update(Message::Cancel);
+        let _ = app.update(Message::CloseMainDialog);
         assert!(!app.check_pending);
         assert_eq!(matches!(app.busy, Some(Job::CheckPool)), minutes > 0);
     }
@@ -213,7 +222,7 @@ fn external_changes_update_the_ui_without_overwriting_in_flight_work() {
     host.usage_changed();
     let _ = app.update(rx.try_recv().unwrap());
     assert!(app.busy.is_none());
-    app.window = Some(window::Id::unique());
+    app.settings_window = Some(window::Id::unique());
     app.page = Page::Usage;
     host.usage_changed();
     let _ = app.update(rx.try_recv().unwrap());
@@ -400,9 +409,9 @@ fn system_git_enable_and_restore_preserve_existing_config() {
 fn enabling_requires_consent_and_cancel_keeps_git_untouched() {
     let (_dir, mut app) = setup();
     let _ = app.update(Message::Run(Job::Acceleration(true)));
-    assert!(matches!(app.dialog, Some(Dialog::Consent)));
+    assert!(matches!(app.main_dialog, Some(MainDialog::Consent)));
     assert!(app.busy.is_none());
-    let _ = app.update(Message::Cancel);
+    let _ = app.update(Message::CloseMainDialog);
     let settings = app.services.core.snapshot().unwrap().settings;
     assert!(!settings.acceleration_enabled);
     assert!(settings.consent_acknowledged_at.is_none());
@@ -415,8 +424,8 @@ fn existing_consent_does_not_silently_enable_discovery() {
     settings.consent_acknowledged_at = Some(chrono::Utc::now());
     assert!(!settings.discovery_consent);
     let _ = app.run(Job::Acceleration(true));
-    assert!(matches!(app.dialog, Some(Dialog::Consent)));
-    let _ = app.update(Message::Cancel);
+    assert!(matches!(app.main_dialog, Some(MainDialog::Consent)));
+    let _ = app.update(Message::CloseMainDialog);
     let settings = &mut app.snapshot.as_mut().unwrap().settings;
     settings.route_scope = RouteScope::Global;
     settings.acceleration_enabled = true;
@@ -494,9 +503,9 @@ fn consent_error_refreshes_the_snapshot_and_stays_visible() {
             .unwrap(),
     );
     let _ = app.run(Job::Acceleration(true));
-    assert!(matches!(app.dialog, Some(Dialog::Consent)));
+    assert!(matches!(app.main_dialog, Some(MainDialog::Consent)));
     let _ = app.run(Job::Consent);
-    assert!(app.dialog.is_none());
+    assert!(app.main_dialog.is_none());
     let result = Job::Consent.execute(&app.services, |_, _| {});
     assert!(result.is_err()); // manual mode with an empty list
     let _ = app.finish(Completion {
@@ -512,34 +521,46 @@ fn consent_error_refreshes_the_snapshot_and_stays_visible() {
 }
 
 #[test]
-fn render_pages_and_switch_from_sidebar() {
+fn render_settings_and_switch_from_sidebar() {
     let (_dir, mut app) = setup();
     app.services.system_git = true;
     let mut renderer = Renderer::new(FONT, Pixels(16.));
     let export = std::env::var_os("GITBOOST_SCREENSHOTS").map(std::path::PathBuf::from);
-    for (width, height) in [(1100, 760), (1024, 684), (920, 640)] {
+    for (width, height) in [(960, 660), (820, 580)] {
+        app.snapshot
+            .as_mut()
+            .unwrap()
+            .nodes
+            .retain(|n| n.node.built_in);
         let text = "https://example.org\nhttp://invalid.example";
         let import = Dialog::Import {
             editor: text_editor::Content::with_text(text),
             feedback: Some(app.services.core.import_nodes(text).unwrap()),
         };
         for (page, dialog) in [
-            (Page::Overview, None),
+            (Page::Nodes, None),
             (Page::Routes, None),
-            (Page::Download, None),
             (Page::Usage, None),
             (Page::Diagnostics, None),
             (Page::Settings, None),
-            (Page::Settings, Some(import)),
-            (Page::Overview, Some(Dialog::Consent)),
+            (Page::Nodes, Some(import)),
             (Page::Routes, Some(Dialog::Discovery)),
             (Page::Settings, Some(Dialog::Notices)),
         ] {
             // The renderer has no executor for the log reload scheduled by Go.
             app.page = page;
             app.dialog = dialog;
+            if page == Page::Nodes && app.dialog.is_none() {
+                let mut entry = app.snapshot.as_ref().unwrap().nodes[0].clone();
+                entry.node.id = "trial".into();
+                entry.node.name = "Trial".into();
+                entry.node.built_in = false;
+                entry.node.enabled = false;
+                entry.node.rewrite_base = "https://example.org/https://github.com/".into();
+                app.snapshot.as_mut().unwrap().nodes.push(entry);
+            }
             let mut ui = UserInterface::build(
-                app.content(),
+                app.content(true),
                 Size::new(width as f32, height as f32),
                 Default::default(),
                 &mut renderer,
@@ -575,7 +596,6 @@ fn render_pages_and_switch_from_sidebar() {
                 std::fs::create_dir_all(dir).unwrap();
                 let name = match &app.dialog {
                     Some(Dialog::Import { .. }) => "Import".into(),
-                    Some(Dialog::Consent) => "Consent".into(),
                     Some(Dialog::Discovery) => "Discovery".into(),
                     Some(Dialog::Notices) => "Notices".into(),
                     _ => format!("{page:?}"),
@@ -589,7 +609,7 @@ fn render_pages_and_switch_from_sidebar() {
                 )
                 .unwrap();
             }
-            let y = if cfg!(windows) { 141. } else { 170. };
+            let y = if cfg!(windows) { 105. } else { 134. };
             let click = mouse::Button::Left;
             let _ = ui.update(
                 &[
@@ -615,11 +635,11 @@ fn render_pages_and_switch_from_sidebar() {
 fn node_editor_commits_chinese_once_and_does_not_save_preedit() {
     use iced_runtime::core::{input_method::Event as Ime, widget::operation::focusable};
     let (_dir, mut app) = setup();
-    app.page = Page::Settings;
+    app.page = Page::Nodes;
     app.dialog = Some(Dialog::Edit("trial".into()));
     let mut renderer = Renderer::new(FONT, Pixels(16.));
     let mut ui = UserInterface::build(
-        app.content(),
+        app.content(true),
         DEFAULT_SIZE,
         Default::default(),
         &mut renderer,
@@ -641,4 +661,270 @@ fn node_editor_commits_chinese_once_and_does_not_save_preedit() {
         &mut messages,
     );
     assert!(matches!(messages.as_slice(), [Message::Input(value)] if value == "中文"));
+}
+
+#[test]
+fn independent_windows_scope_focus_escape_picker_and_paste() {
+    let (_dir, mut app) = setup();
+    let _ = app.show();
+    let main = app.window.unwrap();
+    let _ = app.update(Message::Go(Page::Routes));
+    let settings = app.settings_window.unwrap();
+    assert_ne!(main, settings);
+    let _ = app.update(Message::Go(Page::Nodes));
+    assert_eq!(app.settings_window, Some(settings));
+    let url = "https://github.com/u/r/releases/latest/download/bin.zip";
+    let paste = || Message::Pasted(main, Some(url.into()));
+    let _ = app.update(Message::Focus(settings, true));
+    let _ = app.update(paste());
+    assert!(app.main_dialog.is_none());
+    let _ = app.update(Message::Notices);
+    let _ = app.update(Message::Focus(main, true));
+    let _ = app.update(Message::Pasted(main, Some("https://github.com/u/r".into())));
+    assert!(app.main_dialog.is_none());
+    let _ = app.update(paste());
+    assert_eq!(app.main_dialog, Some(MainDialog::Download));
+    assert_eq!(app.url, url);
+    assert!(app.busy.is_none());
+    let _ = app.update(Message::Url("editing".into()));
+    let _ = app.update(paste());
+    assert_eq!(app.url, "editing");
+    let _ = app.update(Message::Escape(settings));
+    assert!(app.dialog.is_some());
+    let _ = app.update(Message::Escape(main));
+    assert!(app.dialog.is_some() && app.main_dialog.is_none());
+    let _ = app.update(Message::Closed(main));
+    assert!(app.window.is_none() && app.settings_window == Some(settings));
+    let _ = app.update(Message::Closed(settings));
+    assert!(app.dialog.is_none() && app.settings_window.is_none());
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let _ = app.update(Message::Tray(tray::Event::Download));
+        let main = app.window.unwrap();
+        assert_eq!(app.main_dialog, Some(MainDialog::Download));
+        let _ = app.update(Message::Tray(tray::Event::Settings));
+        assert!(app.settings_window.is_some());
+        let _ = app.update(Message::Closed(app.settings_window.unwrap()));
+        assert_eq!(app.window, Some(main));
+        assert_eq!(app.main_dialog, Some(MainDialog::Download));
+    }
+}
+
+#[test]
+fn main_window_states_and_clicks() {
+    let (_dir, mut app) = setup();
+    app.services.system_git = true;
+    let mut renderer = Renderer::new(FONT, Pixels(16.));
+    let export = std::env::var_os("GITBOOST_SCREENSHOTS").map(PathBuf::from);
+    let original = app.snapshot.clone().unwrap();
+    for name in [
+        "Direct",
+        "Consent",
+        "Conflict",
+        "DownloadEmpty",
+        "Testing",
+        "Download",
+        "Probing",
+        "Success",
+        "Failure",
+        "Active",
+        "Broken",
+        "CoreError",
+        "Isolated",
+    ] {
+        let mut s = original.clone();
+        s.environment.git_available = true;
+        s.environment.trace2_target_overridden = false;
+        s.environment.conflicts = 0;
+        s.environment.conflict_scan_error = None;
+        s.environment.discovery_warning = None;
+        app.services.system_git = name != "Isolated";
+        app.core_error = (name == "CoreError").then(|| "核心库故障".into());
+        app.main_dialog = match name {
+            "Consent" => Some(MainDialog::Consent),
+            "Conflict" => Some(MainDialog::Conflict("existing".into())),
+            "DownloadEmpty" | "Download" | "Probing" | "Success" | "Failure" => {
+                Some(MainDialog::Download)
+            }
+            _ => None,
+        };
+        if !matches!(
+            name,
+            "Direct" | "DownloadEmpty" | "Testing" | "Isolated" | "CoreError"
+        ) {
+            let node = &mut s.nodes[0];
+            node.health = available_health();
+            node.health.median_latency_ms = Some(86);
+            if matches!(name, "Active" | "Broken") {
+                s.settings.current_node_id = Some(node.node.id.clone());
+                s.settings.acceleration_enabled = true;
+                s.environment.routing_active = name == "Active";
+            }
+        }
+        app.progress = (name == "Testing").then_some((3, 10));
+        app.url = "https://github.com/user/project/archive/main.zip".into();
+        app.busy = (name == "Probing").then(|| Job::Download(app.url.clone(), vec![]));
+        app.download = matches!(name, "Success" | "Failure").then(|| DownloadAttempt {
+            target: downloads::prepare_target(&app.url, &s.nodes[0].node).unwrap(),
+            attempted_node_ids: vec![s.nodes[0].node.id.clone()],
+            has_remaining: true,
+            failure: (name == "Failure").then(|| DownloadFailure {
+                message: "无法通过该节点获取此文件".into(),
+                detail: "连接超时".into(),
+            }),
+        });
+        app.snapshot = Some(s);
+        let mut ui = UserInterface::build(
+            app.content(false),
+            MAIN_SIZE,
+            Default::default(),
+            &mut renderer,
+        );
+        let mut messages = vec![];
+        let _ = ui.update(
+            &[Event::Window(window::Event::RedrawRequested(
+                iced::time::Instant::now(),
+            ))],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        ui.draw(
+            &mut renderer,
+            &Theme::Light,
+            &Default::default(),
+            mouse::Cursor::Unavailable,
+        );
+        if let Some(dir) = &export {
+            std::fs::create_dir_all(dir).unwrap();
+            let pixels = renderer.screenshot(Size::new(380, 520), 1., Color::WHITE);
+            image::save_buffer(
+                dir.join(format!("{name}-380.png")),
+                &pixels,
+                380,
+                520,
+                image::ColorType::Rgba8,
+            )
+            .unwrap();
+        }
+        let mut click = |x, y| {
+            messages.clear();
+            let _ = ui.update(
+                &[
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                ],
+                mouse::Cursor::Available(Point::new(x, y)),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            messages.pop()
+        };
+        if matches!(name, "Direct" | "Active" | "Broken") {
+            let Some(Message::Run(Job::Acceleration(enable))) = click(190., 200.) else {
+                panic!("{name}")
+            };
+            assert_eq!(enable, name == "Direct");
+            assert!(matches!(
+                click(340., if cfg!(windows) { 30. } else { 52. }),
+                Some(Message::Go(Page::Settings))
+            ));
+            assert!(matches!(click(190., 490.), Some(Message::Download)));
+        } else if name == "CoreError" {
+            assert!(click(190., 200.).is_none());
+        }
+    }
+}
+
+#[test]
+fn download_result_keeps_only_attempted_nodes_and_notices_stay_with_origin() {
+    let (_dir, mut app) = setup();
+    let main = window::Id::unique();
+    let settings = window::Id::unique();
+    app.window = Some(main);
+    app.settings_window = Some(settings);
+    app.focused_window = Some(main);
+    let _ = app.update(Message::Download);
+    let url = "https://github.com/u/r/archive/main.zip";
+    app.url = url.into();
+    for id in ["first", "second"] {
+        let _ = app.run(Job::Download(url.into(), app.attempted.clone()));
+        let attempt = DownloadAttempt {
+            target: downloads::prepare_target(url, &app.snapshot.as_ref().unwrap().nodes[0].node)
+                .unwrap(),
+            attempted_node_ids: vec![id.into()],
+            has_remaining: true,
+            failure: None,
+        };
+        let _ = app.update(Message::Finished(Box::new(Completion {
+            result: Ok(ResultData::Download(attempt)),
+            snapshot: None,
+            usage: app.services.core.usage_log(),
+        })));
+        assert_eq!(app.main_dialog, Some(MainDialog::Download));
+    }
+    assert_eq!(app.attempted, ["first", "second"]);
+    let _ = app.update(Message::CloseMainDialog);
+    assert!(app.url.is_empty() && app.download.is_none() && app.attempted.is_empty());
+    let _ = app.run(Job::TestAll);
+    app.focused_window = Some(settings);
+    let _ = app.update(Message::Finished(Box::new(Completion {
+        result: Err("线路 核心库 检测失败，已切换到 FastGit。".into()),
+        snapshot: None,
+        usage: app.services.core.usage_log(),
+    })));
+    assert!(app.core_error.is_none());
+    assert_eq!(app.notice_window, Some(main));
+}
+
+#[test]
+fn background_errors_attach_to_next_opened_window_and_compact_height_renders() {
+    let (_dir, mut app) = setup();
+    let _ = app.update(Message::Error("线路 核心库 检测失败，已恢复直连。".into()));
+    assert!(app.core_error.is_none());
+    assert!(app.notice.is_some());
+    assert!(app.notice_window.is_none());
+
+    // Closing dialogs while no window is open must not wipe pending background errors.
+    let _ = app.update(Message::Cancel);
+    let _ = app.update(Message::CloseMainDialog);
+    assert!(app.notice.is_some());
+    assert!(app.notice_window.is_none());
+
+    // Opening a window via show() binds the pending background error to it.
+    let _ = app.show();
+    assert!(app.window.is_some());
+    assert_eq!(app.notice_window, app.window);
+
+    // Compact height (Windows 1366x768 @ 150% -> 380x408) renders overview & modals cleanly.
+    let mut renderer = Renderer::new(FONT, Pixels(16.));
+    for dialog in [None, Some(MainDialog::Consent), Some(MainDialog::Download)] {
+        app.main_dialog = dialog;
+        let mut ui = UserInterface::build(
+            app.content(false),
+            Size::new(380., 408.),
+            Default::default(),
+            &mut renderer,
+        );
+        let mut messages = vec![];
+        let _ = ui.update(
+            &[Event::Window(window::Event::RedrawRequested(
+                iced::time::Instant::now(),
+            ))],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        ui.draw(
+            &mut renderer,
+            &Theme::Light,
+            &Default::default(),
+            mouse::Cursor::Unavailable,
+        );
+        let pixels = renderer.screenshot(Size::new(380, 408), 1., Color::WHITE);
+        assert!(pixels.as_chunks::<4>().0.iter().any(|c| c[..3] != [255, 255, 255]));
+    }
 }

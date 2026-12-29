@@ -19,7 +19,24 @@ if sys.platform == 'darwin':
 
 
 class Measurements(unittest.TestCase):
-    def test_only_click_manage_after_scrolling_both_node_links_into_view(self):
+    @unittest.skipUnless(sys.platform == 'darwin', 'requires Quartz')
+    def test_compact_and_settings_windows(self):
+        for width, height in [(380, 520), (820, 580), (960, 660)]:
+            bounds = dict(Width=width, Height=height)
+            self.assertTrue(mac_ui.main_window(0, bounds))
+            self.assertFalse(mac_ui.main_window(1, bounds))
+        self.assertFalse(mac_ui.main_window(0, dict(Width=500, Height=530)))
+        windows = [dict(kCGWindowOwnerPID=42, kCGWindowLayer=0,
+                        kCGWindowBounds=dict(Width=w, Height=h))
+                   for w, h in [(380, 520), (820, 580)]]
+        with patch.object(mac_ui.q, 'CGWindowListCopyWindowInfo', return_value=windows):
+            self.assertFalse(mac_ui.picker(42))
+            windows.append(dict(kCGWindowOwnerPID=43, kCGWindowLayer=0,
+                                kCGWindowOwnerName='Open and Save Panel Service',
+                                kCGWindowBounds=dict(Width=850, Height=520)))
+            self.assertTrue(mac_ui.picker(42))
+
+    def test_manage_requires_both_links_in_first_node_row(self):
         from PIL import Image
         for scale in (1, 2):
             image = Image.new('RGB', (1024 * scale, 681 * scale), 'white')
@@ -29,10 +46,11 @@ class Measurements(unittest.TestCase):
             for x in (918, 962):
                 blue(x, 120)  # Save button
                 blue(x, 413)  # Refresh link below the node
-            blue(918, 361)
+            y = 171 if trial.WIN else 200
+            blue(918, y)
             self.assertIsNone(trial.manage_button(image, 1024))
-            blue(962, 361)
-            self.assertEqual(trial.manage_button(image, 1024), (962, 390 if trial.WIN else 361))
+            blue(962, y)
+            self.assertEqual(trial.manage_button(image, 1024), (962, 200))
 
     @unittest.skipUnless(sys.platform == 'darwin', 'requires Quartz')
     def test_scroll_hovers_and_sends_wheel_at_same_window_relative_point(self):

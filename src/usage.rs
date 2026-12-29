@@ -237,9 +237,13 @@ pub fn start_recheck(app: impl Desktop, node_id: String, smart: bool) {
                     FailoverOutcome::Skipped => unreachable!(),
                 }
             }
-            Err(error) => app
-                .core()
-                .usage_connection_failed(&format!("automatic failover recheck failed: {error}")),
+            Err(error) => {
+                app.core()
+                    .usage_connection_failed(&format!("automatic failover recheck failed: {error}"));
+                if let Some(core_error) = gitboost_core::load_error() {
+                    app.error(core_error);
+                }
+            }
         }
     });
 }
